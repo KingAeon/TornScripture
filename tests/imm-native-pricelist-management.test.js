@@ -654,11 +654,15 @@ test('mobile Trader Deals shell supports scrolling to the native Undo controls',
   assert.match(source, /\.tsimm-trader-deals-shell \.tsimm-trader-deals-list\{flex:0 0 auto;max-height:30dvh\}/);
 });
 
-test('Act IV-B branch metadata identifies an isolated test build without live update URLs', () => {
-  assert.match(source, /^\/\/ @name\s+TornScripture - Item Market Margin \(Act IV-B Test Build\)$/m);
-  assert.match(source, /^\/\/ @namespace\s+https:\/\/github\.com\/KingAeon\/TornScripture\/act-iv-b-test$/m);
+test('IMM release metadata preserves the production identity and main update URLs', () => {
+  assert.match(source, /^\/\/ @name\s+TornScripture - Item Market Margin$/m);
+  assert.match(source, /^\/\/ @namespace\s+https:\/\/github\.com\/KingAeon\/TornScripture$/m);
   assert.match(source, /^\/\/ @version\s+0\.19\.40$/m);
-  assert.doesNotMatch(source, /^\/\/ @(?:downloadURL|updateURL)\b/m);
+  const releaseUrl = 'https://raw.githubusercontent.com/KingAeon/TornScripture/main/TornScripture-Item-Market-Margin.user.js';
+  for (const field of ['downloadURL', 'updateURL']) {
+    const values = [...source.matchAll(new RegExp(`^// @${field}[^\\S\\r\\n]+(\\S+)$`, 'gm'))];
+    assert.deepEqual(values.map((match) => match[1]), [releaseUrl]);
+  }
   assert.match(source, /version: '0\.19\.40'/);
 });
 
