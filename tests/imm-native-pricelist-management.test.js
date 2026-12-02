@@ -490,7 +490,7 @@ test('native Move and Disconnect refuse an unresolved or unreadable Report whole
     assert.equal(await env.imm.disconnectTraderPricelist('source-1'), false);
     env.failGetKeys.clear();
     assert.deepEqual(env.snapshotStorage(), before);
-    assert.match(env.imm.state.traderUi.deals.linkMessage, /could not check Trader Report/);
+    assert.match(env.imm.state.traderUi.deals.linkMessage, /could not check the saved Trader Report whole-book Undo/);
     assert.equal(env.prompts.length, 0);
   });
 });
