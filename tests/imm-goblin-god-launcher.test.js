@@ -10,6 +10,7 @@ const listenerRegistrations = [];
 global.localStorage = {
   getItem(key) { return storage.get(key) ?? null; },
   setItem(key, value) { storage.set(key, String(value)); },
+  removeItem(key) { storage.delete(key); },
 };
 
 function makeElement() {
@@ -92,7 +93,7 @@ globalThis.__TS_IMM_TEST_MODE__ = true;
 
 let imm;
 before(() => {
-  const scriptPath = path.join(__dirname, '..', 'TornScripture-Item-Market-Margin.user.js');
+  const scriptPath = process.env.TSIMM_TEST_SCRIPT || path.join(__dirname, '..', 'TornScripture-Item-Market-Margin.user.js');
   vm.runInThisContext(fs.readFileSync(scriptPath, 'utf8'), { filename: scriptPath });
   imm = globalThis.__TS_IMM_TEST_EXPORTS__;
   assert.ok(imm, 'IMM test exports must be available');
@@ -443,4 +444,246 @@ test('viewport bounds follow the visual viewport offsets and scale', () => {
     { schemaVersion: 1, side: 'right', top: 335 },
   );
   window.visualViewport = previous;
+});
+
+function makeExpanded(scale = 1, origin = { left: 0, top: 0 }) {
+  const { panel } = makeScaledLauncher(scale, origin);
+  panel.id = 'tornscripture-imm-panel';
+  panel.offsetWidth = 292;
+  panel.offsetHeight = 420;
+  panel.collapsed = false;
+  panel.classList.contains = (name) => name === 'tsimm-collapsed' && panel.collapsed;
+  panel.getBoundingClientRect = function getBoundingClientRect() {
+    const width = this.collapsed ? 52 : this.offsetWidth;
+    const height = this.collapsed ? 52 : this.offsetHeight;
+    return {
+      left: origin.left + (this.style.left === '' ? 80 : Number.parseFloat(this.style.left) || 0) * scale,
+      top: origin.top + (this.style.top === '' ? 240 : Number.parseFloat(this.style.top) || 0) * scale,
+      width: width * scale, height: height * scale,
+    };
+  };
+  panel.style = { left: '', top: '', right: '', bottom: '' };
+  panel.querySelector = () => null;
+  panel.classList.toggle = () => {};
+  panel.innerHTML = '';
+  panel.hasPointerCapture = () => true;
+  panel.releasePointerCapture = () => { panel.released = true; };
+  const surface = {
+    closest(selector) {
+      if (selector === '[data-tsimm-panel-drag]') return this;
+      if (selector === '#tornscripture-imm-panel') return panel;
+      return null;
+    },
+  };
+  elementsById.set(panel.id, panel);
+  imm.state.settings.collapsed = false;
+  imm.state.launcherPointerGesture = null;
+  imm.state.panelPosition = null;
+  imm.state.launcherSafeAreaInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+  window.visualViewport.width = 400;
+  window.visualViewport.height = 800;
+  window.visualViewport.offsetLeft = 0;
+  window.visualViewport.offsetTop = 0;
+  return { panel, surface };
+}
+
+test('expanded header drag persists separately, reloads, and survives collapse and expansion', () => {
+  const { panel, surface } = makeExpanded();
+  const launcherBefore = JSON.stringify(imm.state.launcherPosition);
+  const launcherStored = storage.get('tornscripture-imm-launcher-position-v1');
+  imm.handleLauncherPointerDown(pointerEvent(surface, 30, 100, 260, { pointerType: 'touch' }));
+  assert.equal(panel.style.left, '', 'default appearance is retained before a drag');
+  imm.handleLauncherPointerMove(pointerEvent(surface, 30, 50, 330));
+  assert.equal(panel.style.left, '30px');
+  assert.equal(panel.style.top, '310px');
+  imm.handleLauncherPointerUp(pointerEvent(panel, 30, 50, 330));
+  assert.deepEqual(imm.loadPanelPosition(), { schemaVersion: 1, left: 30, top: 310 });
+  assert.equal(JSON.stringify(imm.state.launcherPosition), launcherBefore);
+  assert.equal(storage.get('tornscripture-imm-launcher-position-v1'), launcherStored);
+  assert.equal(panel.released, true);
+
+  imm.state.panelPosition = imm.loadPanelPosition();
+  panel.collapsed = true;
+  imm.state.settings.collapsed = true;
+  imm.applyLauncherPosition(panel);
+  assert.deepEqual(imm.loadPanelPosition(), { schemaVersion: 1, left: 30, top: 310 });
+  panel.collapsed = false;
+  imm.state.settings.collapsed = false;
+  imm.applyLauncherPosition(panel);
+  assert.equal(panel.style.left, '30px');
+  assert.equal(panel.style.top, '310px');
+});
+
+test('expanded drag tracks mouse and touch through scaled origins without edge snap', () => {
+  for (const pointerType of ['mouse', 'touch']) {
+    const { panel, surface } = makeExpanded(0.65, { left: 12, top: 18 });
+    const before = panel.getBoundingClientRect();
+    imm.handleLauncherPointerDown(pointerEvent(surface, 31, before.left + 10, before.top + 10, { pointerType }));
+    imm.handleLauncherPointerMove(pointerEvent(surface, 31, before.left + 50, before.top + 70, { pointerType }));
+    const moved = panel.getBoundingClientRect();
+    assert.ok(Math.abs(moved.left - before.left - 40) < 1e-8);
+    assert.ok(Math.abs(moved.top - before.top - 60) < 1e-8);
+    imm.handleLauncherPointerUp(pointerEvent(panel, 31, before.left + 50, before.top + 70));
+    assert.ok(Math.abs(panel.getBoundingClientRect().left - moved.left) <= 1);
+  }
+});
+
+test('expanded position reset only removes its own preference and restores CSS defaults', () => {
+  const { panel } = makeExpanded();
+  imm.state.panelPosition = { schemaVersion: 1, left: 30, top: 100 };
+  imm.savePanelPosition(imm.state.panelPosition);
+  imm.applyLauncherPosition(panel);
+  const before = new Map(storage);
+  const launcherBefore = JSON.stringify(imm.state.launcherPosition);
+  const reset = { closest(selector) { return selector === '#tornscripture-imm-panel' ? panel : null; } };
+  const click = {
+    target: { closest(selector) { return selector === '[data-tsimm-panel-reset]' ? reset : null; } },
+    preventDefault() {}, stopImmediatePropagation() {},
+  };
+  assert.equal(imm.suppressDraggedLauncherClick(click), true);
+  assert.equal(imm.state.panelPosition, null);
+  assert.equal(panel.style.left, '');
+  assert.equal(panel.style.bottom, '');
+  before.delete('tornscripture-imm-panel-position-v1');
+  assert.deepEqual(storage, before);
+  assert.equal(JSON.stringify(imm.state.launcherPosition), launcherBefore);
+  imm.renderPanel();
+  assert.match(panel.innerHTML, /type="button" data-tsimm-panel-reset>Reset panel position/);
+  assert.match(panel.innerHTML, /data-tsimm-panel-drag/);
+});
+
+test('expanded position rejects malformed preferences and tolerates unavailable storage', () => {
+  const valid = { schemaVersion: 1, left: 20, top: 30 };
+  for (const invalid of [null, [], {}, { ...valid, schemaVersion: 2 }, { ...valid, left: '20' },
+    { ...valid, top: -1 }, { ...valid, top: Infinity }, { ...valid, left: NaN }, { ...valid, left: 100001 }]) {
+    assert.equal(imm.normalizePanelPosition(invalid), null);
+  }
+  const blocked = { getItem() { throw Error('blocked'); }, setItem() { throw Error('blocked'); } };
+  assert.equal(imm.loadPanelPosition(blocked), null);
+  assert.equal(imm.savePanelPosition(valid, blocked), false);
+  assert.equal(imm.loadPanelPosition({ getItem() { return '{broken'; } }), null);
+  const { panel } = makeExpanded();
+  imm.state.panelPosition = { ...valid, left: Infinity };
+  imm.applyLauncherPosition(panel);
+  assert.equal(panel.style.left, '');
+});
+
+test('expanded panel clamps on rerender, rotation and visual viewport movement, including oversized content', () => {
+  const { panel } = makeExpanded();
+  imm.state.panelPosition = { schemaVersion: 1, left: 900, top: 900 };
+  imm.renderPanel();
+  assert.equal(panel.style.left, '100px');
+  assert.equal(panel.style.top, '372px');
+  window.visualViewport.width = 360;
+  window.visualViewport.height = 300;
+  window.visualViewport.offsetLeft = 20;
+  window.visualViewport.offsetTop = 30;
+  window.getComputedStyle = () => ({ paddingTop: '24px', paddingRight: '12px', paddingBottom: '30px', paddingLeft: '10px' });
+  imm.handleLauncherViewportChange();
+  assert.deepEqual(imm.state.panelPosition, { schemaVersion: 1, left: 68, top: 62 });
+  assert.deepEqual(imm.loadPanelPosition(), imm.state.panelPosition);
+  panel.offsetWidth = 600;
+  imm.applyLauncherPosition(panel);
+  assert.equal(panel.style.left, '38px', 'oversized header retains a safe drag surface');
+  assert.equal(panel.style.top, '62px');
+  window.getComputedStyle = () => ({ paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px' });
+});
+
+test('expanded pointer cancel, capture loss, detached panel and collapse clean up without committing a move', () => {
+  for (const reason of ['pointercancel', 'lostpointercapture', 'detached', 'collapsed']) {
+    const { panel, surface } = makeExpanded();
+    imm.state.panelPosition = { schemaVersion: 1, left: 80, top: 240 };
+    imm.applyLauncherPosition(panel);
+    imm.handleLauncherPointerDown(pointerEvent(surface, 32, 100, 260));
+    imm.handleLauncherPointerMove(pointerEvent(surface, 32, 50, 330));
+    assert.ok(imm.state.launcherPointerGesture);
+    if (reason === 'detached') {
+      panel.isConnected = false;
+      imm.handleLauncherPointerMove(pointerEvent(panel, 32, 60, 340));
+    } else if (reason === 'collapsed') {
+      imm.state.settings.collapsed = true;
+      panel.collapsed = true;
+      imm.applyLauncherPosition(panel);
+    } else {
+      imm.handleLauncherPointerCancel({ type: reason, target: panel, pointerId: 32 });
+      assert.equal(panel.style.left, '80px');
+    }
+    assert.equal(imm.state.launcherPointerGesture, null);
+    assert.deepEqual(imm.state.panelPosition, { schemaVersion: 1, left: 80, top: 240 });
+    assert.equal(panel.released, true);
+  }
+});
+
+test('expanded drag excludes controls and scrolling, uses a threshold, and suppresses only the generated click', () => {
+  const { panel, surface } = makeExpanded();
+  for (const type of ['button', 'input', 'select', 'textarea', 'a', 'summary', 'contenteditable', 'body']) {
+    const target = { closest(selector) {
+      if (selector === 'button,input,select,textarea,a,summary,[contenteditable]' && type !== 'body') return this;
+      if (selector === '[data-tsimm-panel-drag]' && type !== 'body') return surface;
+      return null;
+    } };
+    imm.handleLauncherPointerDown(pointerEvent(target, 34, 100, 260));
+    assert.equal(imm.state.launcherPointerGesture, null, type);
+  }
+  imm.handleLauncherPointerDown(pointerEvent(surface, 34, 100, 260, { isPrimary: false }));
+  assert.equal(imm.state.launcherPointerGesture, null);
+  imm.handleLauncherPointerDown(pointerEvent(surface, 34, 100, 260));
+  const small = pointerEvent(surface, 34, 103, 263);
+  imm.handleLauncherPointerMove(small);
+  assert.equal(small.defaultPrevented, undefined);
+  imm.handleLauncherPointerUp(small);
+  assert.equal(imm.state.panelPosition, null);
+  imm.handleLauncherPointerDown(pointerEvent(surface, 35, 100, 260));
+  imm.handleLauncherPointerMove(pointerEvent(surface, 35, 50, 330));
+  imm.renderPanel();
+  assert.ok(imm.state.launcherPointerGesture, 'stable panel owns capture during header replacement');
+  imm.handleLauncherPointerUp(pointerEvent(panel, 35, 50, 330));
+  const ghost = { target: panel, detail: 1, preventDefault() {}, stopImmediatePropagation() {} };
+  assert.equal(imm.suppressDraggedLauncherClick(ghost), true);
+  assert.equal(imm.suppressDraggedLauncherClick(ghost), false);
+  const keyboard = { ...ghost, detail: 0 };
+  imm.state.launcherSuppressClick = true;
+  assert.equal(imm.suppressDraggedLauncherClick(keyboard), false);
+});
+
+test('Trader Book keeps closed Tools, dossier, detached host and stale generation gates', () => {
+  const generation = 51;
+  const tools = { isConnected: true, open: false };
+  let dossier = null;
+  let mode = 'tsimm-trader-book-compact';
+  const shell = { classList: { contains(value) { return value === mode; } }, contains(value) { return value === tools; } };
+  const list = {};
+  const overlay = {
+    isConnected: true, dataset: { tsimmTraderGeneration: String(generation) },
+    querySelector(selector) {
+      if (selector === '.tsimm-trader-dossier-shell') return dossier;
+      if (selector === '.tsimm-trader-book-shell') return shell;
+      if (selector === '.tsimm-trader-list') return list;
+      if (selector === '[data-tsimm-trader-decoration-host]') return host;
+      return null;
+    },
+  };
+  const host = {
+    isConnected: true, dataset: { tsimmTraderGeneration: String(generation) },
+    closest(selector) {
+      if (selector === '#tornscripture-imm-traders') return overlay;
+      if (selector === 'details.tsimm-trader-tools') return tools;
+      return null;
+    },
+  };
+  assert.equal(imm.traderBookDecorationHost(overlay, generation), null);
+  tools.open = true;
+  assert.equal(imm.traderBookDecorationHost(overlay, generation), host);
+  assert.equal(imm.traderBookDecorationHost(overlay, generation - 1), null);
+  dossier = {};
+  assert.equal(imm.traderBookDecorationHost(overlay, generation), null);
+  dossier = null;
+  host.isConnected = false;
+  assert.equal(imm.traderBookDecorationHost(overlay, generation), null);
+  host.isConnected = true;
+  tools.open = false;
+  mode = 'tsimm-trader-book-detailed';
+  assert.equal(imm.traderBookDecorationHost(overlay, generation), host);
+  overlay.isConnected = false;
+  assert.equal(imm.traderBookDecorationHost(overlay, generation), null);
 });

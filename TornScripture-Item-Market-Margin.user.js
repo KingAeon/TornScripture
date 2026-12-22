@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TornScripture - Item Market Margin
 // @namespace    https://github.com/KingAeon/TornScripture
-// @version      0.19.40
+// @version      0.19.41
 // @description  Item-market and overseas profit overlays with Quick MAX, single-item trader exits, curated watchlists, market-velocity learning, compact tap-expandable Priced Trade badges with reliable Qty-adjacent MAX filling and a compact header, trader dossiers, classified trader controls, trader capture, Trade Exit Audit, purchase history, cross-channel purchase dedupe, reversible duplicate-ledger cleanup, capital-source lot tracking, and receipt audits.
 // @author       KingAeon
 // @match        https://www.torn.com/*
@@ -21,8 +21,8 @@
   'use strict';
 
   if (typeof window !== 'undefined') {
-    window.__TSIMM_CORE_TX_CAPTURE__ = Object.freeze({ owner: 'core', version: '0.19.40' });
-    window.__TSIMM_CORE_WATCHLISTS__ = Object.freeze({ owner: 'core', version: '0.19.40' });
+    window.__TSIMM_CORE_TX_CAPTURE__ = Object.freeze({ owner: 'core', version: '0.19.41' });
+    window.__TSIMM_CORE_WATCHLISTS__ = Object.freeze({ owner: 'core', version: '0.19.41' });
   }
 
 
@@ -322,7 +322,7 @@
   const EARLY_CAPTURE_NOTICE = consumeEarlyCaptureNotice() || consumeEarlyBridgeFailureNotice();
 
   /*
-   * TORNSCRIPTURE - ITEM MARKET MARGIN v0.19.40
+   * TORNSCRIPTURE - ITEM MARKET MARGIN v0.19.41
    *
    * SAFETY BOUNDARY
    * - Reads item names, lowest prices, market values, NPC store buyback values, visible listing rows, price pages, and trade manifests.
@@ -343,7 +343,7 @@
     shortName: 'IMM',
     brandName: 'GOBLIN GOD',
     brandSubtitle: 'IMM engine',
-    version: '0.19.40',
+    version: '0.19.41',
     panelId: 'tornscripture-imm-panel',
     styleId: 'tornscripture-imm-style',
     badgeClass: 'tsimm-margin-badge',
@@ -368,6 +368,7 @@
     sharedCatalogStorageKey: 'tornscripture-ish-torn-catalog-v1',
     settingsStorageKey: 'tornscripture-imm-settings-v1',
     launcherPositionStorageKey: 'tornscripture-imm-launcher-position-v1',
+    panelPositionStorageKey: 'tornscripture-imm-panel-position-v1',
     ledgerStorageKey: 'tornscripture-imm-ledger-v1',
     tradeJournalStorageKey: 'tornscripture-imm-unresolved-trade-journal-v1',
     ledgerCleanupBackupStorageKey: 'tornscripture-imm-ledger-cleanup-backup-v1',
@@ -697,6 +698,7 @@
     settings: normalizeSettings(loadJson(APP.settingsStorageKey, DEFAULT_SETTINGS)),
     launcherPosition: loadLauncherPosition(),
     launcherSafeAreaInsets: null,
+    panelPosition: loadPanelPosition(),
     launcherPointerGesture: null,
     launcherSuppressClick: false,
     launcherInteractionsBound: false,
@@ -925,15 +927,94 @@
     return insets;
   }
 
-  function applyLauncherPosition(panel, viewport = launcherViewport()) {
-    if (!state.settings.collapsed) {
-      panel.style.left = '';
-      panel.style.right = '';
-      panel.style.top = '';
-      panel.style.bottom = '';
+  function normalizePanelPosition(raw) {
+    if (!raw || typeof raw !== 'object' || raw.schemaVersion !== 1
+      || !['left', 'top'].every((key) => typeof raw[key] === 'number'
+        && Number.isFinite(raw[key]) && raw[key] >= 0 && raw[key] <= 100000)) return null;
+    return { schemaVersion: 1, left: Math.round(raw.left), top: Math.round(raw.top) };
+  }
+
+  function loadPanelPosition(storage) {
+    try {
+      return normalizePanelPosition(JSON.parse((storage || globalThis.localStorage).getItem(APP.panelPositionStorageKey) || 'null'));
+    } catch {
+      return null;
+    }
+  }
+
+  function savePanelPosition(position, storage) {
+    const normalized = normalizePanelPosition(position);
+    if (!normalized) return false;
+    try {
+      (storage || globalThis.localStorage).setItem(APP.panelPositionStorageKey, JSON.stringify(normalized));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function panelPositionBounds(viewport, size) {
+    const safe = viewport.safeArea || {};
+    // An oversized panel stays anchored inside the safe area with its header
+    // recoverable. A panel that fits stays wholly inside the visible viewport.
+    return launcherPositionBounds(viewport, {
+      width: Math.min(size.width, Math.max(1, viewport.width - (safe.left || 0) - (safe.right || 0) - 2 * LAUNCHER_EDGE_GAP)),
+      height: Math.min(size.height, Math.max(1, viewport.height - (safe.top || 0) - (safe.bottom || 0) - 2 * LAUNCHER_EDGE_GAP)),
+    });
+  }
+
+  function clampPanelPosition(position, viewport, size) {
+    const bounds = panelPositionBounds(viewport, size);
+    return {
+      schemaVersion: 1,
+      left: Math.round(Math.min(bounds.maxLeft, Math.max(bounds.minLeft, position.left))),
+      top: Math.round(Math.min(bounds.maxTop, Math.max(bounds.minTop, position.top))),
+    };
+  }
+
+  function clearPanelPositionStyles(panel) {
+    for (const side of ['left', 'right', 'top', 'bottom']) panel.style[side] = '';
+  }
+
+  function applyExpandedPanelPosition(panel, viewport) {
+    const previous = normalizePanelPosition(state.panelPosition);
+    if (!previous) {
+      clearPanelPositionStyles(panel);
       return;
     }
-    if (state.launcherPointerGesture?.panel === panel) return;
+    viewport.safeArea = readLauncherSafeAreaInsets();
+    panel.style.left = '0px';
+    panel.style.right = 'auto';
+    panel.style.top = '0px';
+    panel.style.bottom = 'auto';
+    const origin = panel.getBoundingClientRect();
+    const scale = launcherCoordinateScale(panel, origin);
+    const position = clampPanelPosition(previous, viewport, origin);
+    state.panelPosition = position;
+    if (previous.left !== position.left || previous.top !== position.top) savePanelPosition(position);
+    panel.style.left = `${(position.left - origin.left) / scale.x}px`;
+    panel.style.top = `${(position.top - origin.top) / scale.y}px`;
+  }
+
+  function resetExpandedPanelPosition() {
+    clearLauncherPointerGesture();
+    state.launcherSuppressClick = false;
+    state.panelPosition = null;
+    try { localStorage.removeItem(APP.panelPositionStorageKey); } catch {}
+    const panel = document.getElementById(APP.panelId);
+    if (panel && !state.settings.collapsed) clearPanelPositionStyles(panel);
+  }
+
+  function applyLauncherPosition(panel, viewport = launcherViewport()) {
+    const gesture = state.launcherPointerGesture;
+    if (gesture?.panel === panel) {
+      if (gesture.expanded === !state.settings.collapsed) return;
+      clearLauncherPointerGesture();
+    }
+    if (!state.settings.collapsed) {
+      applyExpandedPanelPosition(panel, viewport);
+      return;
+    }
     viewport.safeArea = readLauncherSafeAreaInsets();
     panel.style.left = '0px';
     panel.style.right = 'auto';
@@ -973,17 +1054,41 @@
     return gesture;
   }
 
+  function panelDragSurfaceFromTarget(target) {
+    if (target?.closest?.('button,input,select,textarea,a,summary,[contenteditable]')) return null;
+    return target?.closest?.('[data-tsimm-panel-drag]') || null;
+  }
+
+  function panelGestureValid(gesture) {
+    return gesture.panel.isConnected
+      && gesture.expanded === !gesture.panel.classList.contains('tsimm-collapsed');
+  }
+
   function handleLauncherPointerDown(event) {
     state.launcherSuppressClick = false;
-    if (state.launcherPointerGesture || event.button !== 0) return;
+    if (state.launcherPointerGesture || event.button !== 0 || event.isPrimary === false) return;
     const button = launcherButtonFromTarget(event.target);
-    const panel = button?.closest?.(`#${APP.panelId}`);
-    if (!button || !panel?.classList?.contains('tsimm-collapsed')) return;
+    const surface = button || panelDragSurfaceFromTarget(event.target);
+    const panel = surface?.closest?.(`#${APP.panelId}`);
+    if (!panel || (button ? !panel.classList.contains('tsimm-collapsed') : panel.classList.contains('tsimm-collapsed'))) return;
+    const expanded = !button;
     const rect = panel.getBoundingClientRect();
     const scale = launcherCoordinateScale(panel, rect);
+    let startStyleLeft = Number.parseFloat(panel.style.left) || 0;
+    let startStyleTop = Number.parseFloat(panel.style.top) || 0;
+    if (expanded) {
+      // Measure the fixed-position origin once, including a scaled ancestor.
+      // Restore default right/bottom anchoring until a real drag begins.
+      const styles = Object.fromEntries(['left', 'right', 'top', 'bottom'].map((key) => [key, panel.style[key]]));
+      Object.assign(panel.style, { left: '0px', top: '0px', right: 'auto', bottom: 'auto' });
+      const origin = panel.getBoundingClientRect();
+      startStyleLeft = (rect.left - origin.left) / scale.x;
+      startStyleTop = (rect.top - origin.top) / scale.y;
+      Object.assign(panel.style, styles);
+    }
     state.launcherPointerGesture = {
       panel,
-      captureTarget: panel,
+      expanded,
       pointerId: event.pointerId,
       captureTarget: null,
       startX: event.clientX,
@@ -992,8 +1097,8 @@
       offsetY: event.clientY - rect.top,
       startRectLeft: rect.left,
       startRectTop: rect.top,
-      startStyleLeft: Number.parseFloat(panel.style.left) || 0,
-      startStyleTop: Number.parseFloat(panel.style.top) || 0,
+      startStyleLeft,
+      startStyleTop,
       scaleX: scale.x,
       scaleY: scale.y,
       renderedWidth: rect.width,
@@ -1002,10 +1107,15 @@
     };
   }
 
+  function panelGestureBounds(gesture, viewport) {
+    const size = { width: gesture.renderedWidth, height: gesture.renderedHeight };
+    return gesture.expanded ? panelPositionBounds(viewport, size) : launcherPositionBounds(viewport, size);
+  }
+
   function handleLauncherPointerMove(event) {
     const gesture = state.launcherPointerGesture;
     if (!gesture || event.pointerId !== gesture.pointerId) return;
-    if (!gesture.panel.isConnected || !gesture.panel.classList?.contains('tsimm-collapsed')) {
+    if (!panelGestureValid(gesture)) {
       clearLauncherPointerGesture();
       return;
     }
@@ -1021,10 +1131,7 @@
     if (!gesture.moved) return;
     const viewport = launcherViewport();
     viewport.safeArea = readLauncherSafeAreaInsets();
-    const bounds = launcherPositionBounds(viewport, {
-      width: gesture.renderedWidth,
-      height: gesture.renderedHeight,
-    });
+    const bounds = panelGestureBounds(gesture, viewport);
     const left = Math.min(bounds.maxLeft, Math.max(bounds.minLeft, event.clientX - gesture.offsetX));
     const top = Math.min(bounds.maxTop, Math.max(bounds.minTop, event.clientY - gesture.offsetY));
     gesture.panel.style.left = `${gesture.startStyleLeft + ((left - gesture.startRectLeft) / gesture.scaleX)}px`;
@@ -1038,19 +1145,22 @@
     const gesture = state.launcherPointerGesture;
     if (!gesture || event.pointerId !== gesture.pointerId) return;
     clearLauncherPointerGesture();
-    if (!gesture.moved || !gesture.panel.isConnected
-      || !gesture.panel.classList?.contains('tsimm-collapsed')) return;
+    if (!gesture.moved || !panelGestureValid(gesture)) return;
     const viewport = launcherViewport();
     viewport.safeArea = readLauncherSafeAreaInsets();
-    const bounds = launcherPositionBounds(viewport, {
-      width: gesture.renderedWidth,
-      height: gesture.renderedHeight,
-    });
+    const bounds = panelGestureBounds(gesture, viewport);
     const left = Math.min(bounds.maxLeft, Math.max(bounds.minLeft, event.clientX - gesture.offsetX));
     const top = Math.min(bounds.maxTop, Math.max(bounds.minTop, event.clientY - gesture.offsetY));
     const side = left + (gesture.renderedWidth / 2) < (Number(viewport.left) || 0) + (viewport.width / 2) ? 'left' : 'right';
-    state.launcherPosition = clampLauncherPosition({ schemaVersion: 1, side, top }, viewport);
-    saveLauncherPosition(state.launcherPosition);
+    if (gesture.expanded) {
+      state.panelPosition = clampPanelPosition({ schemaVersion: 1, left, top }, viewport, {
+        width: gesture.renderedWidth, height: gesture.renderedHeight,
+      });
+      savePanelPosition(state.panelPosition);
+    } else {
+      state.launcherPosition = clampLauncherPosition({ schemaVersion: 1, side, top }, viewport);
+      saveLauncherPosition(state.launcherPosition);
+    }
     state.launcherSuppressClick = true;
     applyLauncherPosition(gesture.panel, viewport);
   }
@@ -1067,8 +1177,15 @@
   }
 
   function suppressDraggedLauncherClick(event) {
+    const reset = event.target?.closest?.('[data-tsimm-panel-reset]');
+    if (reset?.closest?.(`#${APP.panelId}`)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      resetExpandedPanelPosition();
+      return true;
+    }
     const targetIsPanel = event.target === document.getElementById(APP.panelId);
-    if (!state.launcherSuppressClick || (!launcherButtonFromTarget(event.target) && !targetIsPanel)) return false;
+    if (!state.launcherSuppressClick || (!launcherButtonFromTarget(event.target) && !panelDragSurfaceFromTarget(event.target) && !targetIsPanel)) return false;
     if (!event.detail) {
       state.launcherSuppressClick = false;
       return false;
@@ -1085,7 +1202,11 @@
       pointerId: state.launcherPointerGesture.pointerId,
     });
     const panel = document.getElementById(APP.panelId);
-    if (!panel || !state.settings.collapsed) return;
+    if (!panel) return;
+    if (!state.settings.collapsed) {
+      applyLauncherPosition(panel);
+      return;
+    }
     const previous = state.launcherPosition;
     const viewport = launcherViewport();
     viewport.safeArea = readLauncherSafeAreaInsets();
@@ -2130,8 +2251,10 @@
     const mismatch = preview.mismatch || weav3rCaptureIdentityMismatch(request, identity, location.href);
     panel.innerHTML = `
       <div class="tsimm-head">
-        <strong>🧌 ${escapeHtml(APP.brandName)}</strong>
-        <small>${escapeHtml(APP.brandSubtitle)} v${escapeHtml(APP.version)} · TornW3B pricelist</small>
+        <div class="tsimm-panel-drag" data-tsimm-panel-drag title="Drag to move panel">
+          <strong>🧌 ${escapeHtml(APP.brandName)}</strong>
+          <small>${escapeHtml(APP.brandSubtitle)} v${escapeHtml(APP.version)} · TornW3B pricelist</small>
+        </div>
         <button class="tsimm-launcher" type="button" data-tsimm-launcher data-tsimm-weav3r-action="toggle" aria-label="${state.settings.collapsed ? 'Open' : 'Collapse'} GOBLIN GOD IMM panel" aria-expanded="${!state.settings.collapsed}">${state.settings.collapsed ? '🧌' : '−'}</button>
       </div>
       <div class="tsimm-body">
@@ -2146,6 +2269,7 @@
         <div class="tsimm-actions">
           <button class="tsimm-btn tsimm-btn-blue" type="button" data-tsimm-weav3r-action="capture-return" ${mismatch ? 'disabled' : ''}>Capture & return to Torn</button>
           <button class="tsimm-btn" type="button" data-tsimm-weav3r-action="rescan">Rescan page</button>
+          <button class="tsimm-btn" type="button" data-tsimm-panel-reset>Reset panel position</button>
         </div>
       </div>`;
     applyLauncherPosition(panel);
@@ -15359,6 +15483,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       #${APP.panelId} *{box-sizing:border-box}
       #${APP.panelId}.tsimm-collapsed{width:${LAUNCHER_SIZE}px;height:${LAUNCHER_SIZE}px;min-width:${LAUNCHER_SIZE}px;max-height:none!important;border:0;border-radius:50%;background:transparent;overflow:visible}
       .tsimm-head{display:flex;align-items:center;gap:7px;padding:8px 9px;background:#292530;border-bottom:1px solid #4e475b}
+      .tsimm-panel-drag{display:flex;flex:1;min-width:0;align-items:center;gap:7px;touch-action:none;user-select:none;-webkit-user-select:none;cursor:move}.tsimm-collapsed .tsimm-panel-drag{display:none}
       .tsimm-head strong{flex:1;font-size:13px}.tsimm-head small{color:#aaa1b7}.tsimm-head button,.tsimm-btn{border:1px solid #625a70;border-radius:7px;background:#393341;color:#fff;padding:6px 8px;font-weight:700;cursor:pointer}
       .tsimm-head{flex:0 0 auto}.tsimm-head button{padding:2px 7px}.tsimm-launcher{touch-action:none;user-select:none;-webkit-user-select:none}.tsimm-body{min-height:0;padding:9px;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch}.tsimm-collapsed{max-height:none!important}.tsimm-collapsed .tsimm-body,.tsimm-collapsed .tsimm-head strong,.tsimm-collapsed .tsimm-head small{display:none}.tsimm-collapsed .tsimm-head{width:${LAUNCHER_SIZE}px;height:${LAUNCHER_SIZE}px;min-height:${LAUNCHER_SIZE}px;gap:0;padding:0;border:0;border-radius:50%;background:transparent}.tsimm-collapsed .tsimm-head .tsimm-launcher{display:flex;flex:0 0 ${LAUNCHER_SIZE}px;align-items:center;justify-content:center;width:${LAUNCHER_SIZE}px;height:${LAUNCHER_SIZE}px;padding:0;border:1px solid #a7d94f;border-radius:50%;background:#25320f;color:#e9ffb4;font-size:23px;line-height:1;box-shadow:0 5px 16px #000a}
       .tsimm-status{display:grid;grid-template-columns:repeat(auto-fit,minmax(44px,1fr));gap:5px;margin-bottom:7px}.tsimm-stat{padding:5px;border:1px solid #46404f;border-radius:7px;background:#242129;text-align:center}.tsimm-stat strong{display:block;font-size:14px}.tsimm-stat span{color:#b7afc0;font-size:10px}
@@ -15710,8 +15835,10 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       : '';
     panel.innerHTML = `
       <div class="tsimm-head">
-        <strong>🧌 ${escapeHtml(APP.brandName)}</strong>
-        <small>${escapeHtml(APP.brandSubtitle)} v${escapeHtml(APP.version)} · ${escapeHtml(stats.pageType)}</small>
+        <div class="tsimm-panel-drag" data-tsimm-panel-drag title="Drag to move panel">
+          <strong>🧌 ${escapeHtml(APP.brandName)}</strong>
+          <small>${escapeHtml(APP.brandSubtitle)} v${escapeHtml(APP.version)} · ${escapeHtml(stats.pageType)}</small>
+        </div>
         <button class="tsimm-launcher" type="button" data-tsimm-launcher data-tsimm-action="toggle" aria-label="${state.settings.collapsed ? 'Open' : 'Collapse'} GOBLIN GOD IMM panel" aria-expanded="${!state.settings.collapsed}">${state.settings.collapsed ? '🧌' : '−'}</button>
       </div>
       <div class="tsimm-body">
@@ -15730,6 +15857,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
           <button class="tsimm-btn tsimm-btn-primary" type="button" data-tsimm-action="sync" ${state.syncing ? 'disabled' : ''}>${state.syncing ? 'Syncing…' : 'Sync values'}</button>
           <button class="tsimm-btn" type="button" data-tsimm-action="scan">Scan page</button>
           <button class="tsimm-btn" type="button" data-tsimm-action="diagnostics">Copy diagnostics</button>
+          <button class="tsimm-btn" type="button" data-tsimm-panel-reset>Reset panel position</button>
           <button class="tsimm-btn" type="button" data-tsimm-action="ledger-open">Ledger (${formatInteger(ledger.lots)})</button>
           <button class="tsimm-btn tsimm-btn-blue" type="button" data-tsimm-action="inventory-open-reconcile">${isInventory ? 'Reconcile inventory' : 'Open Inventory & Reconcile'}</button>
           <button class="tsimm-btn" type="button" data-tsimm-action="traders-open">Traders (${formatInteger(state.traders.length)})</button>
@@ -16357,6 +16485,13 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
   if (globalThis.__TS_IMM_TEST_MODE__) {
     globalThis.__TS_IMM_TEST_EXPORTS__ = {
       state,
+      traderBookDecorationHost,
+      normalizePanelPosition,
+      loadPanelPosition,
+      savePanelPosition,
+      clampPanelPosition,
+      resetExpandedPanelPosition,
+      handleLauncherViewportChange,
       normalizeLauncherPosition,
       loadLauncherPosition,
       saveLauncherPosition,
@@ -17546,6 +17681,9 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
 
   function openTraderRefreshDialog() {
     traderRefreshDialogOpen = true;
+    // The modal owns its lifecycle independently of generation-bound book tools.
+    injectStyle();
+    renderTraderRefreshDialog();
     scheduleTorn();
   }
 
