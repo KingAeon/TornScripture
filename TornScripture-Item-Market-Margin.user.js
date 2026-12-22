@@ -5658,6 +5658,7 @@
       tradeMySide: null,
       tradeSideSource: null,
       tradeItemRows: 0,
+      tradeIncomingItemRows: 0,
       tradeMatchedItems: 0,
       tradeUnmatchedItems: 0,
       tradeMarketTotal: 0,
@@ -6638,6 +6639,11 @@
     stats.tradeLedgerFullCoverage = Boolean(recorded?.fullCoverage);
     if (recorded) return recorded;
 
+    // A subset of the manifest cannot claim the entire payment. A missing
+    // payment must not become zero proceeds via Number(null) in the planner.
+    if (stats.tradeUnmatchedItems || !stats.tradeItems.length
+      || !Number.isFinite(stats.tradeNetCash)) return null;
+
     const plan = ledgerSalePlan(stats);
     stats.tradeLedgerCostBasis = plan.trackedCostBasis;
     stats.tradeLedgerTrackedQuantity = plan.trackedQuantity;
@@ -7141,8 +7147,8 @@
 
   function parseCombinedTradeItemRow(row) {
     const text = normalizeWhitespace(row?.innerText || '');
-    const markerCount = (text.match(/(?:\bx|×)\s*[\d,]+\b/gi) || []).length;
-    if (markerCount <= 1) return [];
+    const markers = [...text.matchAll(/(?:\bx|×)\s*([\d,]+)\b/gi)];
+    if (markers.length <= 1) return [];
 
     const matches = [];
     const catalogItems = Object.values(state.catalog.itemsByName || {})
@@ -7168,7 +7174,21 @@
         });
       }
     }
-    return matches.sort((a, b) => a.start - b.start);
+    // Torn can group multiple names in one mobile row. Preserve every quantity,
+    // including entries the catalog cannot identify, in the coverage check.
+    const byEnd = new Map(matches.map(item => [item.end, item]));
+    let start = 0;
+    return markers.map((marker) => {
+      const end = marker.index + marker[0].length;
+      const item = byEnd.get(end);
+      // A suffix match alone cannot identify a longer, uncatalogued name.
+      const completeName = item && item.start >= start && !text.slice(start, item.start).trim();
+      start = end;
+      return completeName ? item : {
+        row, annotationRow: null, fallbackCombined: true, name: '', itemId: null,
+        quantity: parseNumber(marker[1]),
+      };
+    });
   }
 
   function parseTradeItemsFromRow(row) {
@@ -8848,6 +8868,13 @@
 
   function buildTradeExitAudit(stats) {
     const items = Array.isArray(stats?.tradeItems) ? stats.tradeItems : [];
+    const unpriced = Number(stats?.tradeUnmatchedItems || 0);
+    const totalTypes = items.length + unpriced;
+    // Never attribute a whole bundle to the one recognized line, or treat
+    // receipt cash as a fresh quote. A log route alone does not prove finality.
+    const paused = unpriced ? 'incomplete'
+      : stats?.tradeCompleted || tradeRouteStep() === 'logview' ? 'history'
+        : stats?.tradeIncomingItemRows ? 'mixed' : null;
     const favoriteRefs = tradeExitFavoriteRefs();
     const favoriteTraders = state.traders.filter((trader) => tradeExitTraderIsFavorite(trader, favoriteRefs));
     const currentTrader = currentTradeTrader(stats);
@@ -8860,6 +8887,7 @@
     });
     const liveSingleItem = items.length === 1
       && Number.isFinite(stats?.tradeNetCash)
+      && stats.tradeNetCash > 0
       && Number(items[0]?.quantity) > 0;
     const auditItems = [];
     let actionableTypes = 0;
@@ -8875,7 +8903,7 @@
     let unknownCount = 0;
     const minimumSwitchGain = Math.max(0, Number(state.settings.tradeExitMinimumSwitchGain) || 0);
 
-    for (const item of items) {
+    for (const item of paused ? [] : items) {
       const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
       const catalog = catalogItemFor(item.name, item.itemId);
       const targetEach = Math.max(0, Number(item.targetEach) || traderPayout(catalog?.marketPrice || item.marketPrice));
@@ -9030,14 +9058,11 @@
       });
     }
 
-    const totalTypes = items.length;
-    const fullCoverage = totalTypes > 0
-      && actionableTypes === totalTypes
-      && Number(stats?.tradeUnmatchedItems || 0) === 0;
+    const fullCoverage = !paused && totalTypes > 0 && actionableTypes === totalTypes;
     const netCash = Number.isFinite(stats?.tradeNetCash) ? Number(stats.tradeNetCash) : null;
     const offerVsBest = fullCoverage && netCash !== null ? netCash - bestKnownTotal : null;
     const potentialLeftBehind = offerVsBest === null ? null : Math.max(0, -offerVsBest);
-    const overallStatus = betterElsewhereCount + npcBetterCount > 0
+    const overallStatus = paused || (betterElsewhereCount + npcBetterCount > 0
       ? 'review'
       : staleCount > 0
         ? 'stale'
@@ -9045,8 +9070,11 @@
           ? 'unknown'
           : totalTypes > 0
             ? 'sell-here'
-            : 'empty';
+            : 'empty');
     const overallLabel = {
+      incomplete: 'Price all items to compare exits.',
+      history: 'Past trade. Live exit comparison is off.',
+      mixed: 'Items on both sides. Cash alone cannot price this trade.',
       review: `${betterElsewhereCount + npcBetterCount} route${betterElsewhereCount + npcBetterCount === 1 ? '' : 's'} to review`,
       stale: 'Refresh captured prices',
       unknown: 'Incomplete exit coverage',
@@ -9286,16 +9314,17 @@
 
     const parsed = tradeItemRowElements(mySide).flatMap(parseTradeItemsFromRow);
     stats.tradeItemRows = parsed.length;
+    stats.tradeIncomingItemRows = otherSide.rowCount;
     const matched = [];
     const unmatched = [];
     for (const item of parsed) {
       const catalog = catalogItemFor(item.name, item.itemId);
-      if (catalog) {
+      if (Number.isFinite(catalog?.marketPrice) && catalog.marketPrice > 0) {
         const enriched = { ...item, catalog };
         matched.push(enriched);
         addTradeItemBadge(enriched);
       } else {
-        unmatched.push({ name: item.name, quantity: item.quantity, itemId: item.itemId });
+        unmatched.push({ name: item.name || 'Unidentified item', quantity: item.quantity, itemId: item.itemId });
       }
     }
     if (parsed.some((item) => item.fallbackCombined)) {
@@ -9307,11 +9336,14 @@
     })));
     const traderCash = cashFromTradeSide(otherSide);
     const myCash = cashFromTradeSide(mySide);
-    const netCash = Number.isFinite(traderCash)
-      ? traderCash - (Number.isFinite(myCash) ? myCash : 0)
+    // The ledger consumes net cash as the entire sale proceeds. Keep both
+    // cash fields visible, but do not value incoming goods at zero.
+    const netCash = !stats.tradeIncomingItemRows && Number.isFinite(traderCash) && Number.isFinite(myCash)
+      ? traderCash - myCash
       : null;
-    const difference = Number.isFinite(netCash) ? netCash - totals.targetTotal : null;
-    const effectivePercent = Number.isFinite(netCash) && totals.marketTotal > 0
+    const comparable = matched.length > 0 && !unmatched.length && Number.isFinite(netCash);
+    const difference = comparable ? netCash - totals.targetTotal : null;
+    const effectivePercent = comparable && totals.marketTotal > 0
       ? netCash / totals.marketTotal * 100
       : null;
 
@@ -9345,6 +9377,12 @@
     } else if (unmatched.length) {
       stats.tradeStatus = 'incomplete';
       stats.notes.push(`${unmatched.length} trade item${unmatched.length === 1 ? '' : 's'} could not be priced, so the total is incomplete.`);
+    } else if (stats.tradeIncomingItemRows) {
+      stats.tradeStatus = 'incomplete';
+      stats.notes.push('The other player is also offering items. Cash comparisons are unavailable.');
+    } else if (!Number.isFinite(myCash)) {
+      stats.tradeStatus = 'incomplete';
+      stats.notes.push('Your cash amount is unknown. Waiting for both sides of the trade.');
     } else if (!Number.isFinite(traderCash)) {
       stats.tradeStatus = 'pending';
       stats.notes.push('Your 99% target is ready; no cash offer was detected on the trader side yet.');
@@ -10477,8 +10515,17 @@
     if (isInventory) stats.notes.push('Inventory page ready. Open Reconcile to check the dedicated API key and compare holdings.');
     if (isPriceCapturePage) stats.notes.push('Trader capture is armed. Use Capture this page after the pricing or receipt content finishes loading.');
     stats.scannedAt = new Date().toISOString();
-    if (!catalogCount()) stats.notes.push('No catalog values cached. Press Sync values.');
-    if (stats.categoryCandidates && !stats.categoryMatched) {
+    const hasCatalog = catalogCount() > 0;
+    if (!hasCatalog) {
+      const detected = [
+        [stats.categoryCandidates, 'market tile'],
+        [stats.listingCandidates, 'listing row'],
+        [stats.overseasCandidates, 'shop row'],
+      ].filter(([count]) => count > 0)
+        .map(([count, label]) => `${formatInteger(count)} ${label}${count === 1 ? '' : 's'}`);
+      const prefix = detected.length ? `Detected ${detected.join(', ')}. ` : '';
+      stats.notes.push(`${prefix}No catalog values cached. Press Sync values.`);
+    } else if (stats.categoryCandidates && !stats.categoryMatched) {
       stats.notes.push('Category tiles were found, but their names did not match the cached catalog.');
     }
     if (stats.listingMarketValue && !stats.listingCandidates) {
@@ -10487,14 +10534,14 @@
     if (stats.listingCandidates && !stats.listingMarketValue) {
       if (stats.listingMarketValueSource === 'page-transition') {
         stats.notes.push('The Item Market page is still switching items; IMM is waiting for the visible item name to match the URL.');
-      } else {
+      } else if (hasCatalog) {
         stats.notes.push('Listing rows were found, but no market value could be resolved from the page or cached item ID.');
       }
     }
     if (stats.listingMarketValueSource === 'catalog-item-id') {
       stats.notes.push('The compact listing page hid Value; IMM used the cached catalog value for the itemID in the URL.');
     }
-    if (isOverseas && stats.overseasCandidates && !stats.overseasMatched) {
+    if (hasCatalog && isOverseas && stats.overseasCandidates && !stats.overseasMatched) {
       stats.notes.push('Overseas shop rows were found, but their item names did not match the cached catalog.');
     }
     if (isOverseas && stats.overseasDetectedLoad === null) {
@@ -15591,6 +15638,10 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
   function tradeExitAuditHtml(stats) {
     const audit = stats?.tradeExitAudit;
     if (!state.settings.showTradeExitAudit || !audit || stats.pageType !== 'trade') return '';
+    if (['incomplete', 'history', 'mixed'].includes(audit.overallStatus)) {
+      return `<div class="tsimm-trade-exit-audit"><strong>🧭 Trade Exit Audit</strong>
+        <div class="tsimm-trade-exit-empty">${escapeHtml(audit.overallLabel)}</div></div>`;
+    }
     const showAll = state.settings.tradeExitShowAllItems === true;
     const problemItems = audit.items.filter((item) => !['sell-here', 'close-enough'].includes(item.status));
     const visibleItems = showAll ? audit.items : problemItems;
@@ -15676,6 +15727,10 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
   function tradeSummaryHtml(stats) {
     if (stats.pageType !== 'trade') return '';
     const status = stats.tradeStatus || 'incomplete';
+    const partial = stats.tradeUnmatchedItems > 0;
+    const priced = stats.tradeMatchedItems;
+    const total = priced + stats.tradeUnmatchedItems;
+    const unavailable = status === 'incomplete' || status === 'empty' ? 'Unavailable' : 'Pending';
     const statusLabel = {
       good: '99% protected',
       loss: 'under target',
@@ -15683,7 +15738,8 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       incomplete: 'incomplete',
       empty: 'no items',
     }[status] || status;
-    const netCashText = Number.isFinite(stats.tradeNetCash) ? formatMoney(stats.tradeNetCash) : 'Not detected';
+    const cashKnown = Number.isFinite(stats.tradeTraderCash) && Number.isFinite(stats.tradeMyCash);
+    const netCashText = cashKnown ? formatMoney(stats.tradeTraderCash - stats.tradeMyCash) : 'Not detected';
     const diffClass = status === 'good'
       ? 'tsimm-trade-diff-good'
       : status === 'loss'
@@ -15691,13 +15747,13 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
         : 'tsimm-trade-diff-pending';
     const differenceText = Number.isFinite(stats.tradeDifference)
       ? `${stats.tradeDifference >= 0 ? '+' : ''}${formatMoney(stats.tradeDifference)}`
-      : 'Pending';
+      : unavailable;
     const effectiveText = Number.isFinite(stats.tradeEffectivePercent)
       ? formatPercent(stats.tradeEffectivePercent)
-      : 'Pending';
+      : unavailable;
     const coverageText = stats.tradeLedgerRequestedQuantity
       ? `${formatInteger(stats.tradeLedgerTrackedQuantity)}/${formatInteger(stats.tradeLedgerRequestedQuantity)}`
-      : 'No ledger match';
+      : status === 'incomplete' ? 'Unavailable' : 'No ledger match';
     const saleProfitValue = optionalFiniteNumber(stats.tradeSaleProfit);
     const saleProfitText = saleProfitValue === null
       ? 'Incomplete'
@@ -15724,13 +15780,13 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       <div class="tsimm-trade-card tsimm-trade-${escapeHtml(status)}">
         <div class="tsimm-trade-title"><strong>🤝 Trade manifest</strong><span>${escapeHtml(statusLabel)}</span></div>
         <div class="tsimm-trade-grid">
-          <span>Your item types</span><strong>${formatInteger(stats.tradeMatchedItems)}${stats.tradeUnmatchedItems ? ` + ${formatInteger(stats.tradeUnmatchedItems)} unmatched` : ''}</strong>
-          <span>Ⓜ Full market value</span><strong>${formatMoney(stats.tradeMarketTotal)}</strong>
-          <span>Ⓣ Required trader payout</span><strong>${formatMoney(stats.tradeTargetTotal)}</strong>
+          <span>Your item types</span><strong>${formatInteger(priced)} of ${formatInteger(total)} priced</strong>
+          <span>Ⓜ ${partial ? 'Market subtotal' : 'Full market value'}</span><strong>${priced ? formatMoney(stats.tradeMarketTotal) : 'Unavailable'}</strong>
+          <span>Ⓣ ${partial ? '99% subtotal' : 'Required trader payout'}</span><strong>${priced ? formatMoney(stats.tradeTargetTotal) : 'Unavailable'}</strong>
           <span>Trader cash minus your cash</span><strong>${escapeHtml(netCashText)}</strong>
           <span>Difference from target</span><strong class="${diffClass}">${escapeHtml(differenceText)}</strong>
           <span>Effective payout</span><strong>${escapeHtml(effectiveText)}</strong>
-          <span>Ledger cost basis</span><strong>${formatMoney(stats.tradeLedgerCostBasis)}</strong>
+          <span>Ledger cost basis</span><strong>${stats.tradeLedgerTrackedQuantity ? formatMoney(stats.tradeLedgerCostBasis) : 'Unavailable'}</strong>
           <span>Ledger coverage</span><strong>${escapeHtml(coverageText)}</strong>
           <span>${escapeHtml(saleProfitLabel)}</span><strong class="${saleProfitClass}">${escapeHtml(saleProfitText)}</strong>
           <span>Ledger sale state</span><strong>${escapeHtml(saleStateText)}</strong>
@@ -16524,6 +16580,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       tradeRouteStep,
       tradeCompletionState,
       scanTrade,
+      scanPage,
       maybeAutoRecordCompletedTrade,
       savePendingTradeSaleFromStats,
       diagnostics,

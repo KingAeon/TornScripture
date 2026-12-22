@@ -1,0 +1,299 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const script = process.env.TSIMM_TEST_SCRIPT || path.join(__dirname, '..', 'TornScripture-Item-Market-Margin.user.js');
+const source = new vm.Script(fs.readFileSync(script, 'utf8'), { filename: script });
+const pendingKey = 'tornscripture-imm-pending-trade-sale-v1';
+const apple = { id: 101, name: 'Apple', normalizedName: 'apple', marketPrice: 101 };
+const pear = { id: 102, name: 'Pear', normalizedName: 'pear', marketPrice: 200 };
+
+// Exercise the actual scan, audit and panel together, with no browser or network.
+class Element {
+  constructor(text = '') {
+    this.innerText = this.textContent = text;
+    this.childNodes = [{ nodeType: 3, textContent: text }];
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
+  }
+  getBoundingClientRect() { return { top: 0, left: 0, width: 100, height: 24 }; }
+  getAttribute() { return null; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+  closest() { return null; }
+  contains(node) { return this.children.includes(node); }
+  appendChild(node) { this.children.push(node); node.parentElement = this; }
+  remove() {}
+}
+
+function side(position, heading, items, cash) {
+  const rows = items.map(text => new Element(text));
+  const container = new Element([heading, cash, ...items].join('\n'));
+  container.className = 'user ' + position;
+  container.querySelectorAll = selector => selector === 'li.color2 div.name' ? rows : [];
+  return container;
+}
+
+function page({ rows = [], catalog = [], step = 'view', cash = '$10,000 in trade',
+  ownCash = 'No money in trade', received = [], market = false, completed = false } = {}) {
+  const storage = new Map();
+  const panels = new Map();
+  const left = side('left', 'Your items', rows, ownCash);
+  const right = side('right', 'Buyer', received, cash);
+  const price = new Element('$90 (14)');
+  const tile = new Element('Missing fruit\n$90 (14)');
+  tile.querySelector = selector => selector === 'img' ? new Element() : null;
+  tile.appendChild(price);
+  const body = new Element(completed ? 'Trade was accepted and is now complete!' : '');
+  body.appendChild = node => { if (node.id) panels.set(node.id, node); };
+  const document = {
+    body, head: new Element(), documentElement: new Element(),
+    getElementById: id => panels.get(id) || null,
+    createElement: () => new Element(),
+    querySelector: () => null,
+    querySelectorAll(selector) {
+      if (market) return selector === 'span,div,p,strong,b' ? [price] : [];
+      if (selector === '.trade-cont .user.left') return [left];
+      if (selector === '.trade-cont .user.right') return [right];
+      return [];
+    },
+  };
+  const url = market ? 'page.php?sid=ItemMarket#/market/view=category' : 'trade.php#step=' + step + '&ID=2001';
+  const context = vm.createContext({
+    __TS_IMM_TEST_MODE__: true,
+    document, Element, Node: { TEXT_NODE: 3 }, URL, URLSearchParams,
+    location: new URL('https://www.torn.com/' + url),
+    window: { innerWidth: 390, innerHeight: 844 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: key => storage.delete(key),
+    },
+    setTimeout() {}, clearTimeout() {},
+  });
+  source.runInContext(context);
+  const imm = context.__TS_IMM_TEST_EXPORTS__;
+  const { state } = imm;
+  state.settings.collapsed = false;
+  state.settings.showTradeExitAudit = true;
+  state.settings.showTradeItemBreakdown = true;
+  for (const item of catalog) {
+    state.catalog.itemsByName[item.normalizedName] = item;
+    state.catalog.itemsById[item.id] = item;
+  }
+  state.ledger.lots = [{ id: 'lot', itemId: apple.id, itemName: 'Apple', quantity: 10,
+    remainingQuantity: 10, unitCost: 75, capturedAt: '2026-01-01T00:00:00Z' }];
+  function scan() {
+    imm.scanPage();
+    const html = panels.get('tornscripture-imm-panel').innerHTML;
+    return { stats: state.lastScan, text: html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ') };
+  }
+  return { scan, imm, storage, state };
+}
+
+test('one priced type cannot absorb the entire offer or create a sale preview', () => {
+  const { scan, storage, state, imm } = page({ rows: ['Apple x10', 'Pear x1'], catalog: [apple] });
+  const before = JSON.stringify(state.ledger);
+  const { stats, text } = scan();
+  assert.equal(stats.tradeStatus, 'incomplete');
+  assert.equal(stats.tradeNetCash, 10000);
+  assert.equal(stats.tradeTargetTotal, 990);
+  assert.equal(stats.tradeDifference, null);
+  assert.equal(stats.tradeEffectivePercent, null);
+  assert.equal(stats.tradeSaleProfit, null);
+  assert.equal(stats.tradeLedgerFullCoverage, false);
+  assert.equal(stats.tradeExitAudit.fullCoverage, false);
+  assert.equal(stats.tradeExitAudit.totalTypes, 2);
+  assert.equal(stats.tradeExitAudit.offerVsBest, null);
+  assert.equal(stats.tradeExitAudit.potentialLeftBehind, null);
+  assert.equal(stats.tradeExitAudit.items.some(i => i.currentQuote || i.actionable), false);
+  assert.match(text, /1 of 2 priced/);
+  assert.match(text, /[Ss]ubtotal.*\$990/);
+  assert.match(text, /Trader cash minus your cash \$10,000/);
+  assert.doesNotMatch(text, /Full market value|Required trader payout|SELL HERE|Current route wins|Record completed sale/);
+  assert.throws(() => imm.recordTradeSale(stats), /Unmatched/);
+  assert.equal(imm.savePendingTradeSaleFromStats(stats), null);
+  assert.equal(storage.has(pendingKey), false);
+  assert.equal(JSON.stringify(state.ledger), before);
+});
+
+test('all eight types unpriced shows cash and coverage without inventing a dollar target', () => {
+  const { scan } = page({ rows: Array.from({ length: 8 }, (_, i) => 'Fruit ' + i + ' x2'), step: 'logview' });
+  const { stats, text } = scan();
+  assert.equal(stats.tradeUnmatchedItems, 8);
+  assert.equal(stats.tradeDifference, null);
+  assert.equal(stats.tradeSaleProfit, null);
+  assert.match(text, /0 of 8 priced/);
+  assert.match(text, /Trader cash minus your cash \$10,000/);
+  assert.doesNotMatch(text, /No items to audit|Add items to your side|\+\$10,000|Required trader payout|0\/0 fresh/);
+});
+
+test('unpriced lines prevent saved quotes or NPC payouts from producing an actionable exit', () => {
+  const { scan, state } = page({ rows: ['Apple x10', 'Pear x1'], catalog: [{ ...apple, sellPrice: 120 }] });
+  state.traders = [{ id: 'buyer', name: 'Buyer', normalizedName: 'buyer',
+    pricePageCapturedAt: new Date().toISOString(), pricePageItems: [{ itemId: 101, unitPrice: 100 }] }];
+  const { stats, text } = scan();
+  assert.equal(stats.tradeExitAudit.actionableTypes, 0);
+  assert.doesNotMatch(text, /SELL HERE|NPC BETTER|better elsewhere|Current route wins/i);
+});
+
+test('a catalog entry with only an NPC value is still missing its market price', () => {
+  const { scan, storage } = page({ rows: ['Apple x10', 'Pear x1'],
+    catalog: [apple, { ...pear, marketPrice: 0, sellPrice: 50 }] });
+  const { stats } = scan();
+  assert.equal(stats.tradeUnmatchedItems, 1);
+  assert.equal(stats.tradeDifference, null);
+  assert.equal(storage.has(pendingKey), false);
+});
+
+test('a grouped row preserves unknown quantities even if only one name resolves', () => {
+  const { scan } = page({ rows: ['Apple x10 Pear x7'], catalog: [apple] });
+  const { stats } = scan();
+  assert.equal(stats.tradeMatchedItems, 1);
+  assert.equal(stats.tradeUnmatchedItems, 1);
+  assert.equal(stats.tradeUnmatched[0].quantity, 7);
+  assert.equal(stats.tradeDifference, null);
+});
+
+test('a fully priced group preserves per-unit rounding and never infers a per-type quote', () => {
+  const { scan } = page({ rows: ['Apple x10 Pear x7'], catalog: [apple, pear], ownCash: '$100 in trade' });
+  const { stats } = scan();
+  assert.equal(stats.tradeNetCash, 9900);
+  assert.equal(stats.tradeTargetTotal, 10 * 99 + 7 * 198);
+  assert.equal(stats.tradeDifference, 9900 - 2376);
+  assert.equal(stats.tradeExitAudit.items.every(item => !item.currentQuote), true);
+});
+
+test('a single fully priced cash trade still shows a real quote, margin and preview', () => {
+  const { scan, storage, imm } = page({ rows: ['Apple x10'], catalog: [apple], cash: '$990 in trade' });
+  const { stats, text } = scan();
+  assert.equal(stats.tradeStatus, 'good');
+  assert.equal(stats.tradeDifference, 0);
+  assert.equal(stats.tradeEffectivePercent, 990 / 1010 * 100);
+  assert.equal(stats.tradeExitAudit.items[0].currentQuote.unitPrice, 99);
+  assert.equal(stats.tradeSaleProfit, 240);
+  assert.equal(stats.tradeExitAudit.fullCoverage, true);
+  assert.match(text, /Current route wins/);
+  // Check the existing snapshot writer independently of the page scan order.
+  assert.equal(imm.savePendingTradeSaleFromStats(stats).tradeNetCash, 990);
+  assert.equal(storage.has(pendingKey), true);
+});
+
+test('a past trade never becomes a fresh live offer or overwrites a pending live snapshot', () => {
+  const { scan, storage } = page({ rows: ['Apple x10'], catalog: [apple], step: 'logview' });
+  const { stats, text } = scan();
+  assert.equal(stats.tradeCompleted, false, 'route alone cannot establish completion');
+  assert.doesNotMatch(text, /live offer|Current route wins|SELL HERE|Live cash vs best route/);
+  assert.equal(storage.has(pendingKey), false);
+});
+
+test('an empty manifest is distinct from missing prices even when cash is visible', () => {
+  const { scan } = page();
+  const { stats, text } = scan();
+  assert.equal(stats.tradeStatus, 'empty');
+  assert.equal(stats.tradeDifference, null);
+  assert.match(text, /No items to audit/);
+});
+
+test('an unpriced completed trade cannot consume tracked quantities on repeated scans', () => {
+  const { scan, state, storage } = page({ rows: ['Apple x10', 'Pear x1'], catalog: [apple], completed: true });
+  const before = JSON.stringify(state.ledger);
+  scan();
+  assert.equal(scan().stats.tradeSaleRecorded, false);
+  assert.equal(storage.has(pendingKey), false);
+  assert.equal(JSON.stringify(state.ledger), before);
+});
+
+test('empty market catalog gives one sync hint and the native tile count', () => {
+  const { scan } = page({ market: true });
+  const { stats } = scan();
+  assert.equal(stats.categoryCandidates, 1);
+  assert.equal(stats.notes.length, 1);
+  assert.match(stats.notes[0], /1 (?:market )?tile.*Sync values/);
+  assert.doesNotMatch(stats.notes[0], /did not match/);
+});
+
+test('genuine mismatch still appears when the catalog has data', () => {
+  const { scan } = page({ market: true, catalog: [apple] });
+  const { stats } = scan();
+  assert.equal(stats.categoryCandidates, 1);
+  assert.match(stats.notes.join(' '), /did not match/);
+  assert.doesNotMatch(stats.notes.join(' '), /No catalog/);
+});
+
+test('missing cash leaves payout and profit pending without synthesizing zero proceeds', () => {
+  const { scan } = page({ rows: ['Apple x10'], cash: 'No items in trade', catalog: [apple] });
+  const { stats } = scan();
+  assert.equal(stats.tradeStatus, 'pending');
+  assert.equal(stats.tradeDifference, null);
+  assert.equal(stats.tradeSaleProfit, null);
+});
+
+test('a counterparty offering items as well as money has no inferred per-unit cash quote', () => {
+  const { scan } = page({ rows: ['Apple x10'], catalog: [apple], received: ['Pear x2'] });
+  const { stats } = scan();
+  assert.equal(stats.tradeExitAudit.items.some(item => item.currentQuote?.source === 'live trade cash'), false);
+});
+
+test('partial pricing never replaces a previously recorded profit with a projection', () => {
+  const { scan, state } = page({ rows: ['Apple x10', 'Pear x1'], catalog: [apple] });
+  state.ledger.sales = [{ fingerprint: 'trade:2001', id: 'saved', realizedProfit: 170, fullCoverage: true }];
+  const { stats } = scan();
+  assert.equal(stats.tradeSaleRecorded, true);
+  assert.equal(stats.tradeSaleProfit, 170);
+  assert.equal(stats.tradeDifference, null);
+});
+
+test('returning goods plus money cannot produce a cash-only sale on completion', () => {
+  const { scan, state } = page({ rows: ['Apple x10'], catalog: [apple], received: ['Pear x2'], completed: true });
+  const before = JSON.stringify(state.ledger);
+  const { stats } = scan();
+  assert.equal(stats.tradeTraderCash, 10000);
+  assert.equal(stats.tradeDifference, null);
+  assert.equal(stats.tradeSaleProfit, null);
+  assert.equal(JSON.stringify(state.ledger), before);
+});
+
+test('missing owner cash stays unknown even if an offer is visible', () => {
+  const { scan } = page({ rows: ['Apple x10'], catalog: [apple], ownCash: '' });
+  const { stats } = scan();
+  assert.equal(stats.tradeNetCash, null);
+  assert.equal(stats.tradeDifference, null);
+  assert.equal(stats.tradeSaleProfit, null);
+  assert.equal(stats.tradeExitAudit.items.some(i => i.currentQuote?.source === 'live trade cash'), false);
+});
+
+test('no money on either side cannot manufacture a winning live quote', () => {
+  const { scan } = page({ rows: ['Apple x10'], catalog: [apple], cash: 'No money in trade' });
+  const { stats, text } = scan();
+  assert.equal(stats.tradeTraderCash, 0);
+  assert.equal(stats.tradeExitAudit.sellHereCount, 0);
+  assert.equal(stats.tradeExitAudit.items[0].currentQuote, null);
+  assert.doesNotMatch(text, /Current route wins|✓ SELL HERE/);
+});
+
+test('a grouped name ending in a cheaper catalog name cannot be priced as that item', () => {
+  const { scan } = page({ rows: ['Green Apple x10 Pear x7'], catalog: [apple, pear] });
+  const { stats } = scan();
+  assert.equal(stats.tradeUnmatchedItems, 1);
+  assert.equal(stats.tradeMatchedItems, 1);
+  assert.equal(stats.tradeDifference, null);
+});
+
+test('repeated incomplete scans can recover when missing prices arrive', () => {
+  const { scan, state } = page({ rows: ['Apple x10', 'Pear x1'], catalog: [apple], cash: '$1,188 in trade' });
+  assert.equal(scan().stats.tradeStatus, 'incomplete');
+  assert.equal(scan().stats.tradeDifference, null);
+  state.catalog.itemsByName.pear = state.catalog.itemsById[pear.id] = pear;
+  const { stats, text } = scan();
+  assert.equal(stats.tradeTargetTotal, 1188);
+  assert.equal(stats.tradeDifference, 0);
+  assert.equal(stats.tradeStatus, 'good');
+  assert.match(text, /2 of 2 priced/);
+  assert.doesNotMatch(text, /Market subtotal|Price all items/);
+});
