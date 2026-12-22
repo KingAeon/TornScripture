@@ -93,8 +93,157 @@ function page({ rows = [], catalog = [], step = 'view', cash = '$10,000 in trade
     const html = panels.get('tornscripture-imm-panel').innerHTML;
     return { stats: state.lastScan, text: html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ') };
   }
-  return { scan, imm, storage, state };
+  return { scan, imm, storage, state, document, left, right, location: context.location };
 }
+
+// Torn can render three blank native rows opposite three explicit empty rows.
+// Keep the scanner's normal side queries intact so a placeholder stays unpriced.
+function tradePanel(options = {}) {
+  const fixture = page({ cash: 'No money in trade', ...options });
+  const { document, left, right } = fixture;
+  const wrapper = new Element();
+  const frame = new Element();
+  wrapper.appendChild(frame);
+  const add = new Element();
+  add.getAttribute = key => key === 'href' ? 'trade.php#step=add&ID=2001' : null;
+  const ui = { columns: [left, right], controls: [add], notices: [] };
+  const query = document.querySelectorAll;
+  document.querySelectorAll = selector => selector === '.trade-cont' ? [frame] : query(selector);
+  wrapper.querySelectorAll = selector => selector.includes('[role="alert"]') ? ui.notices : [];
+  frame.querySelectorAll = selector => {
+    if (selector === '.user.left, .user.right') return ui.columns;
+    if (selector === 'a[href*="step=add"]') return ui.controls;
+    return [];
+  };
+  function offer(column, lines) {
+    const rows = lines.map(line => {
+      const row = new Element(line ?? '');
+      row.classList.contains = value => value === 'empty' && line === null;
+      return row;
+    });
+    column.innerText = column.textContent = rows.map(row => row.innerText).join('\n');
+    column.querySelectorAll = selector => {
+      if (selector === 'ul.cont > li') return rows;
+      if (selector === 'li.color2 div.name') return rows.filter(row => / x\d+/.test(row.innerText));
+      return [];
+    };
+  }
+  offer(left, ['No money in trade', 'No items in trade', 'No properties in trade']);
+  offer(right, [null, null, null]);
+  return { ...fixture, ui, offer };
+}
+
+test('a newly initiated trade with blank placeholders is open and empty, even on rescan', () => {
+  const { scan, location, state, storage } = tradePanel();
+  location.hash = '#/step=initiateTrade&inserter=123';
+  const before = JSON.stringify(state.ledger);
+  for (let n = 0; n < 2; n++) {
+    const { stats, text } = scan();
+    assert.match(text, /Trade open — Neither party has added an offer yet\./);
+    assert.doesNotMatch(text, /not recognized|Copy diagnostics from|Side detection: not resolved|1 sides|Trade Exit Audit.*No items to audit|Record completed sale|Ledger sale state/i);
+    assert.equal(stats.tradeNetCash, null);
+    assert.equal(stats.tradeCompleted, false);
+    assert.equal(stats.tradeSaleProfit, null);
+    assert.equal(storage.has(pendingKey), false);
+    assert.equal(JSON.stringify(state.ledger), before);
+  }
+});
+
+test('visible offer count follows both directions and resets without declaring completion', () => {
+  const { scan, left, right, offer, state } = tradePanel({ catalog: [apple] });
+  const before = JSON.stringify(state.ledger);
+  const empty = ['No money in trade', 'No items in trade', 'No properties in trade'];
+  offer(right, empty);
+  assert.match(scan().text, /Neither party has added/);
+  offer(left, [empty[0], 'Apple x10', empty[2]]);
+  offer(right, [null, null, null]);
+  const waiting = scan();
+  assert.match(waiting.text, /One party has added an offer/);
+  assert.doesNotMatch(waiting.text, /not recognized|Neither party/);
+  assert.equal(waiting.stats.tradeNetCash, null);
+  offer(right, ['$990 in trade', empty[1], empty[2]]);
+  const both = scan();
+  assert.match(both.text, /Both parties have added offers/);
+  assert.equal(both.stats.tradeDifference, 0);
+  assert.equal(both.stats.tradeCompleted, false);
+  offer(left, empty);
+  assert.match(scan().text, /One party has added an offer/);
+  offer(right, empty);
+  assert.match(scan().text, /Neither party has added/);
+  assert.equal(JSON.stringify(state.ledger), before);
+});
+
+test('two readable empty columns keep the verified headings and the current trade identity', () => {
+  const { scan, left, right, offer } = tradePanel();
+  offer(right, ['No money in trade', 'No items in trade', 'No properties in trade']);
+  left.querySelector = selector => selector === '.title-black' ? new Element('Your items') : null;
+  right.querySelector = selector => selector === '.title-black' ? new Element('Buyer') : null;
+  const { stats, text } = scan();
+  assert.match(text, /Neither party has added/);
+  assert.equal(stats.tradeCounterparty, 'Buyer');
+  assert.equal(stats.tradeId, '2001');
+  assert.equal(stats.tradeMySide, 'left');
+  assert.equal(stats.tradeNetCash, null);
+  assert.equal(stats.tradeCompleted, false);
+});
+
+test('missing, loading, ambiguous or stale columns cannot stand in for an empty offer', () => {
+  for (const change of [
+    ({ ui }) => ui.columns.pop(),
+    ({ ui, left }) => ui.columns.push(left),
+    ({ offer, right }) => offer(right, [null, null]),
+    ({ offer, right }) => offer(right, ['', '', '']),
+    ({ offer, right }) => offer(right, [null, 'Loading…', null]),
+    ({ offer, left }) => offer(left, ['No money in trade', 'No items in trade', 'Villa']),
+    ({ ui }) => { ui.controls.length = 0; },
+    ({ ui }) => {
+      const stale = new Element();
+      stale.getAttribute = () => 'trade.php#step=add&ID=111';
+      ui.controls.push(stale);
+    },
+    ({ location }) => { location.hash = '#step=view&ID=999'; },
+    ({ location }) => { location.hash = '#step=add&ID=2001'; },
+  ]) {
+    const fixture = tradePanel();
+    change(fixture);
+    const { text } = fixture.scan();
+    assert.doesNotMatch(text, /Neither party has added/);
+    assert.match(text, /Trade sides were not recognized/);
+  }
+});
+
+test('only an explicit expiration for this trade can close the preview as expired', () => {
+  const { ui, scan, storage, state, document, offer, left, right } = tradePanel({ catalog: [apple] });
+  const before = JSON.stringify(state.ledger);
+  document.body.innerText = 'Your previous trade has expired.';
+  ui.notices = [new Element('This trade has expired.')];
+  assert.match(scan().text, /Neither party has added/);
+  ui.controls = [];
+  ui.notices = [new Element('This trade expires in 1 hour.')];
+  assert.doesNotMatch(scan().text, /Trade expired/i);
+  offer(left, ['No money in trade', 'Apple x10', 'No properties in trade']);
+  offer(right, ['$990 in trade', 'No items in trade', 'No properties in trade']);
+  ui.notices = [new Element('This trade has expired.')];
+  const { stats, text } = scan();
+  assert.match(text, /Trade expired/);
+  assert.doesNotMatch(text, /Trade open|Record completed sale|Current route wins|Live cash vs best route/);
+  assert.equal(stats.tradeCompleted, false);
+  assert.equal(stats.tradeSaleProfit, null);
+  assert.equal(storage.has(pendingKey), false);
+  assert.equal(JSON.stringify(state.ledger), before);
+});
+
+test('unpriced history takes priority over live pricing instructions without proving completion', () => {
+  for (const completed of [true, false]) {
+    const { scan } = page({ rows: ['Pear x3'], step: completed ? 'view' : 'logview', completed });
+    const { text, stats } = scan();
+    assert.match(text, /Past trade\. Live exit comparison is off\./);
+    assert.match(text, /0 of 1 priced/);
+    assert.doesNotMatch(text, /Price all items|Trade open|Current route wins/);
+    assert.equal(stats.tradeCompleted, completed);
+    assert.match(text, completed ? /Trade completed/ : /Trade history/);
+  }
+});
 
 test('one priced type cannot absorb the entire offer or create a sale preview', () => {
   const { scan, storage, state, imm } = page({ rows: ['Apple x10', 'Pear x1'], catalog: [apple] });

@@ -5669,6 +5669,7 @@
       tradeDifference: null,
       tradeEffectivePercent: null,
       tradeStatus: 'not-scanned',
+      tradeStage: null,
       tradeId: null,
       tradeCounterparty: null,
       tradeCounterpartyId: null,
@@ -8872,8 +8873,8 @@
     const totalTypes = items.length + unpriced;
     // Never attribute a whole bundle to the one recognized line, or treat
     // receipt cash as a fresh quote. A log route alone does not prove finality.
-    const paused = unpriced ? 'incomplete'
-      : stats?.tradeCompleted || tradeRouteStep() === 'logview' ? 'history'
+    const paused = stats?.tradeCompleted || tradeRouteStep() === 'logview' ? 'history'
+      : unpriced ? 'incomplete'
         : stats?.tradeIncomingItemRows ? 'mixed' : null;
     const favoriteRefs = tradeExitFavoriteRefs();
     const favoriteTraders = state.traders.filter((trader) => tradeExitTraderIsFavorite(trader, favoriteRefs));
@@ -9264,13 +9265,67 @@
     }
   }
 
+  // A placeholder can explain an empty offer. It cannot establish a cash
+  // amount, participant identity, or completion for the Ledger.
+  function tradeOfferPresent(column, sides) {
+    const rows = [...column.querySelectorAll('ul.cont > li')];
+    const side = sides.find(candidate => candidate.element === column);
+    if (side?.rowCount || cashFromTradeSide(side) > 0) return true;
+    if (rows.length !== 3) return null;
+    const labels = rows.map(row => normalizeWhitespace(row.innerText));
+    if (rows.every((row, index) => row.classList.contains('empty') && !labels[index])) return false;
+    if (/^no money in trade$/i.test(labels[0]) && /^no items in trade$/i.test(labels[1])
+      && /^no properties in trade$/i.test(labels[2])) return false;
+    return null;
+  }
+
+  function tradeDisplayStage(sides, completion) {
+    if (completion.completed) return 'completed';
+    const step = completion.routeStep;
+    const history = step === 'logview';
+    if (!history && step !== 'view' && step !== 'initiatetrade') return null;
+    const frames = [...document.querySelectorAll('.trade-cont')].filter(visibleElement);
+    const frame = frames.length === 1 ? frames[0] : null;
+    const controls = frame ? [...frame.querySelectorAll('a[href*="step=add"]')].filter(visibleElement) : [];
+    // Ignore the global event feed, other trades and countdowns. An active
+    // editor takes precedence over a stale notice from the previous trade.
+    const area = frame?.parentElement || document.querySelector('.content-wrapper');
+    if (!controls.length && frames.length <= 1 && area) {
+      const notices = area.querySelectorAll('[role="alert"], .info-msg');
+      if ([...notices].some(node => visibleElement(node)
+        && /^(?:(?:this|the|your) )?trade (?:has )?expired[.!]?$/i.test(normalizeWhitespace(node.innerText)))) {
+        return 'expired';
+      }
+    }
+    if (history) return 'history';
+    if (!controls.length) return null;
+    const ids = controls.map(link => link.getAttribute('href')?.match(/[?&#]ID=(\d+)/i)?.[1]);
+    const id = tradeIdFromLocation() || ids[0];
+    if (!id || ids.some(value => value !== id)) return null;
+    const columns = [...frame.querySelectorAll('.user.left, .user.right')].filter(visibleElement);
+    if (columns.length !== 2 || columns[0] === columns[1]
+      || !['left', 'right'].every(key => columns.some(column => column.className.split(/\s+/).includes(key)))) return null;
+    const offers = columns.map(column => tradeOfferPresent(column, sides));
+    if (offers.includes(null) || !sides.length) return null;
+    return ['open-empty', 'one-sided', 'two-sided'][offers.filter(Boolean).length];
+  }
+
   function scanTrade(stats) {
     const sides = tradeSideCandidates();
     stats.tradeSideCandidates = sides.length;
+    const completion = tradeCompletionState();
+    stats.tradeCompleted = completion.completed;
+    stats.tradeCompletionSource = completion.source || null;
+    stats.tradeStage = tradeDisplayStage(sides, completion);
+    if (stats.tradeStage === 'expired') {
+      stats.tradeStatus = 'expired';
+      return;
+    }
     if (sides.length < 2) {
-      const completion = tradeCompletionState();
-      stats.tradeCompleted = completion.completed;
-      stats.tradeCompletionSource = completion.source || null;
+      if (stats.tradeStage === 'open-empty' || stats.tradeStage === 'one-sided') {
+        stats.tradeStatus = stats.tradeStage === 'open-empty' ? 'empty' : 'pending';
+        return;
+      }
       if (completion.completed && hydrateStatsFromPendingTradeSale(stats)) {
         applyLedgerSalePreview(stats);
         return;
@@ -9298,9 +9353,10 @@
     stats.tradeCounterpartyId = counterpartyIdentity.userId || null;
     stats.tradeCounterpartyProfileUrl = counterpartyIdentity.profileUrl || '';
     stats.tradeCounterpartyBannerUrl = counterpartyIdentity.bannerUrl || '';
-    const completion = tradeCompletionState();
-    stats.tradeCompleted = completion.completed;
-    stats.tradeCompletionSource = completion.source || null;
+    if (stats.tradeStage === 'open-empty') {
+      stats.tradeStatus = 'empty';
+      return;
+    }
     if (!mySide || !otherSide) {
       stats.tradeStatus = 'incomplete';
       stats.notes.push('Could not determine both sides of the trade.');
@@ -15724,8 +15780,23 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     `;
   }
 
+  function tradeStageOnly(stats) {
+    return stats.tradeStage === 'expired' || stats.tradeStage === 'open-empty'
+      || (stats.tradeStage === 'one-sided' && stats.tradeSideCandidates < 2);
+  }
+
   function tradeSummaryHtml(stats) {
     if (stats.pageType !== 'trade') return '';
+    const stageLabel = {
+      'open-empty': '🟡 Trade open — Neither party has added an offer yet.',
+      'one-sided': 'Trade open — One party has added an offer.',
+      'two-sided': 'Trade open — Both parties have added offers.',
+      history: 'Trade history',
+      completed: 'Trade completed',
+      expired: 'Trade expired. Live exit comparison is off.',
+    }[stats.tradeStage];
+    const stageNotice = stageLabel ? `<div class="tsimm-note">${escapeHtml(stageLabel)}</div>` : '';
+    if (tradeStageOnly(stats)) return stageNotice;
     const status = stats.tradeStatus || 'incomplete';
     const partial = stats.tradeUnmatchedItems > 0;
     const priced = stats.tradeMatchedItems;
@@ -15764,7 +15835,8 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     const saleProfitLabel = stats.tradeLedgerFullCoverage ? 'Actual sale profit' : 'Tracked sale profit';
     const saleStateText = stats.tradeSaleRecorded
       ? 'Recorded'
-      : (stats.tradeCompleted ? 'Completed, not recorded' : 'Preview');
+      : stats.tradeCompleted ? 'Completed, not recorded'
+        : stats.tradeStage === 'history' ? 'History only' : 'Preview';
     const itemLines = state.settings.showTradeItemBreakdown
       ? [
           ...stats.tradeItems.map((item) => `<div class="tsimm-trade-item-line"><span>${escapeHtml(item.name)} × ${escapeHtml(formatInteger(item.quantity))}</span><strong>Ⓣ ${escapeHtml(formatMoney(item.targetTotal))}</strong></div>`),
@@ -15778,6 +15850,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       && stats.tradeLedgerTrackedQuantity > 0;
     return `
       <div class="tsimm-trade-card tsimm-trade-${escapeHtml(status)}">
+        ${stageNotice}
         <div class="tsimm-trade-title"><strong>🤝 Trade manifest</strong><span>${escapeHtml(statusLabel)}</span></div>
         <div class="tsimm-trade-grid">
           <span>Your item types</span><strong>${formatInteger(priced)} of ${formatInteger(total)} priced</strong>
@@ -15828,7 +15901,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     const notes = stats.notes.length
       ? stats.notes.map((note) => `<div class="tsimm-note">${escapeHtml(note)}</div>`).join('')
       : '';
-    const statusHtml = isTrade
+    const statusHtml = isTrade && tradeStageOnly(stats) ? '' : isTrade
       ? `<div class="tsimm-status">
           <div class="tsimm-stat"><strong>${formatInteger(stats.tradeMatchedItems)}</strong><span>priced</span></div>
           <div class="tsimm-stat"><strong class="${stats.tradeUnmatchedItems ? 'tsimm-loss-text' : ''}">${formatInteger(stats.tradeUnmatchedItems)}</strong><span>unmatched</span></div>
@@ -15878,7 +15951,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
           <label><input type="checkbox" data-tsimm-quick-max-override ${state.quickMaxOverrideArmed ? 'checked' : ''}> 1-tap</label>
         </div>`
       : '';
-    const tradeControls = isTrade
+    const tradeControls = isTrade && !tradeStageOnly(stats)
       ? `<div class="tsimm-controls"><label>Your trade side</label><select data-tsimm-setting="tradeSidePreference">
           <option value="auto" ${state.settings.tradeSidePreference === 'auto' ? 'selected' : ''}>Auto detect</option>
           <option value="left" ${state.settings.tradeSidePreference === 'left' ? 'selected' : ''}>Left</option>
