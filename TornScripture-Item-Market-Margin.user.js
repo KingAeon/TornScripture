@@ -740,6 +740,7 @@
     tradeExitRemoveBusy: false,
     recentPurchaseFingerprints: loadJson(APP.recentPurchaseFingerprintsStorageKey, []),
     lastScan: emptyScanStats(),
+    tradeDeadline: null,
     syncing: false,
     inventorySyncing: false,
     keyChecking: false,
@@ -5658,6 +5659,7 @@
       tradeMySide: null,
       tradeSideSource: null,
       tradeItemRows: 0,
+      tradeIncomingItemRows: 0,
       tradeMatchedItems: 0,
       tradeUnmatchedItems: 0,
       tradeMarketTotal: 0,
@@ -5668,6 +5670,8 @@
       tradeDifference: null,
       tradeEffectivePercent: null,
       tradeStatus: 'not-scanned',
+      tradeStage: null,
+      tradePickerId: null,
       tradeId: null,
       tradeCounterparty: null,
       tradeCounterpartyId: null,
@@ -6300,17 +6304,24 @@
     }
   }
 
-  function tradeIdFromLocation() {
-    const href = String(location.href || '');
-    const direct = href.match(/[?&#]ID=(\d+)/i);
-    if (direct) return direct[1];
-    try {
-      const url = new URL(href);
-      const hashParams = new URLSearchParams(String(url.hash || '').replace(/^#/, ''));
-      return hashParams.get('ID') || hashParams.get('id') || '';
-    } catch {
-      return '';
-    }
+  function tradeIdFromUrl(href, fallback = '') {
+    // A query and hash can coexist during navigation. Never pick the first
+    // ID when the page refers to two different trades.
+    const ids = [...String(href || '').matchAll(/[?&#]\/?ID=([^?&#]*)/gi)].map(match => match[1]);
+    if (!ids.length) return fallback;
+    return /^[1-9]\d*$/.test(ids[0]) && ids.every(id => id === ids[0]) ? ids[0] : '';
+  }
+
+  function tradeIdFromLocation(fallback = '') {
+    return tradeIdFromUrl(location.href, fallback);
+  }
+
+  function nativeTradeUrlId(value, step) {
+    const href = normalizeHttpUrl(value);
+    if (!isTornPageUrl(href)) return '';
+    const url = new URL(href);
+    const steps = new URLSearchParams(url.hash.replace(/^#\/?/, '')).getAll('step');
+    return url.pathname === '/trade.php' && steps.length === 1 && steps[0] === step ? tradeIdFromUrl(href) : '';
   }
 
   function tradeRouteStep() {
@@ -6326,18 +6337,47 @@
     return normalizeWhitespace(params.get('step')).toLowerCase();
   }
 
-  function tradeCompletionState() {
-    const text = normalizeWhitespace(document.body?.innerText || '');
-    const patterns = [
-      /\btrade was accepted and is now complete\b/i,
-      /\bthe trade (?:has been|was) successfully completed\b/i,
-      /\bthe trade (?:has been|was) completed\b/i,
-      /\btrade completed successfully\b/i,
-    ];
-    const match = patterns.find((pattern) => pattern.test(text));
-    return match
-      ? { completed: true, source: 'completed trade message', routeStep: tradeRouteStep() }
-      : { completed: false, source: '', routeStep: tradeRouteStep() };
+  function tradePageSignals() {
+    const frames = [...document.querySelectorAll('.trade-cont')].filter(visibleElement);
+    const frame = frames.length === 1 ? frames[0] : null;
+    const controls = frame ? [...frame.querySelectorAll('a[href*="step=add"]')].filter(visibleElement) : [];
+    const area = frame?.parentElement || document.querySelector('.content-wrapper');
+    const noticeNodes = area
+      ? [...area.querySelectorAll('[role="alert"], .info-msg, .success-msg')].filter(visibleElement)
+      : [];
+    const notices = noticeNodes.map(node => normalizeWhitespace(node.innerText));
+    // A bare confirmation page may have just one message. Never match a
+    // substring of the entire page, which can contain chat and old events.
+    if (!notices.length && !frames.length) notices.push(normalizeWhitespace((area || document.body)?.innerText || ''));
+    const idle = !controls.length && frames.length <= 1;
+    let noticeStage = null;
+    if (idle && notices.some(text => /^(?:(?:this|the|your) )?trade (?:has )?expired[.!]?$/i.test(text))) {
+      noticeStage = 'expired';
+    } else if (idle && notices.some(text => /^no trade was found\. it may have expired(?:, in which case the goods will be returned to you within 15 minutes)?\.?$/i.test(text))) {
+      noticeStage = 'unavailable';
+    } else if (!frames.length && !tradeIdFromLocation() && ['', 'start'].includes(tradeRouteStep())) {
+      // Torn can repeat the current-list container. A View link is navigation
+      // evidence only, never evidence of a participant or a completed sale.
+      const views = document.querySelectorAll('ul.trades-cont.current a[href*="step=view"]');
+      if ([...views].some(link => visibleElement(link) && nativeTradeUrlId(link.getAttribute('href'), 'view'))) {
+        noticeStage = 'trade-list';
+      } else if (notices.some(text => /^you have no current trades\.?$/i.test(text))) {
+        noticeStage = 'no-trades';
+      }
+    }
+    return { frame, controls, noticeNodes, notices, idle, noticeStage };
+  }
+
+  function tradeCompletionState(signals = tradePageSignals()) {
+    const completed = signals.idle && !signals.noticeStage && signals.notices.some(text =>
+      /^(?:trade was accepted and is now complete|the trade (?:has been|was) (?:successfully )?completed|trade completed successfully)[.!]?$/i.test(text));
+    return { completed, source: completed ? 'completed trade message' : '', routeStep: tradeRouteStep() };
+  }
+
+  function confirmedLiveTradeSale(stats) {
+    return stats?.tradeCompleted && stats.tradeStage === 'completed'
+      && Boolean(stats.tradeId) && stats.tradeId === tradeIdFromLocation()
+      && tradeCompletionState().completed;
   }
 
 
@@ -6442,7 +6482,8 @@
   function savePendingTradeSaleFromStats(stats) {
     if (!stats || stats.pageType !== 'trade' || stats.tradeCompleted) return null;
     if (!Array.isArray(stats.tradeItems) || !stats.tradeItems.length) return null;
-    if (stats.tradeUnmatchedItems || optionalFiniteNumber(stats.tradeNetCash) === null) return null;
+    if (stats.tradeUnmatchedItems || !Number.isFinite(stats.tradeNetCash) || stats.tradeNetCash <= 0
+      || stats.tradeStage === 'history') return null;
     const existing = loadPendingTradeSale();
     const reuseExisting = existing
       && !existing.recordedSaleId
@@ -6476,7 +6517,7 @@
     const pending = loadPendingTradeSale();
     if (!pending) return false;
     const currentTradeId = normalizeWhitespace(tradeIdFromLocation());
-    if (pending.tradeId && currentTradeId && pending.tradeId !== currentTradeId) return false;
+    if (!currentTradeId || pending.tradeId !== currentTradeId) return false;
     stats.tradeId = currentTradeId || pending.tradeId || null;
     stats.tradeCaptureId = pending.captureId;
     stats.tradeCounterparty = pending.tradeCounterparty || null;
@@ -6638,6 +6679,11 @@
     stats.tradeLedgerFullCoverage = Boolean(recorded?.fullCoverage);
     if (recorded) return recorded;
 
+    // A subset of the manifest cannot claim the entire payment. A missing
+    // payment must not become zero proceeds via Number(null) in the planner.
+    if (stats.tradeUnmatchedItems || !stats.tradeItems.length
+      || !Number.isFinite(stats.tradeNetCash) || stats.tradeNetCash <= 0) return null;
+
     const plan = ledgerSalePlan(stats);
     stats.tradeLedgerCostBasis = plan.trackedCostBasis;
     stats.tradeLedgerTrackedQuantity = plan.trackedQuantity;
@@ -6743,16 +6789,26 @@
     if (stats.tradeUnmatchedItems) {
       throw new Error('Unmatched trade items must be resolved before the ledger can consume lots.');
     }
-    if (optionalFiniteNumber(stats.tradeNetCash) === null) {
-      throw new Error('Trader cash was not detected.');
+    // Recovery has its own confirmed source and identifier. A method name
+    // alone cannot turn an open editor into a recovered sale.
+    const recovered = (captureMethod === 'manual-missed-sale-recovery' && /^recovery-\d+$/.test(stats.tradeId))
+      || (stats.apiTradeId > 0 && stats.tradeId === 'api-trade-' + stats.apiTradeId && stats.apiCompletedAt);
+    if (!recovered && !confirmedLiveTradeSale(stats)) {
+      throw new Error('Check Trades. Completion could not be verified for this trade.');
     }
-    tradeCaptureIdForStats(stats, true);
+    if (!Number.isFinite(stats.tradeNetCash) || stats.tradeNetCash <= 0) {
+      throw new Error('Positive net sale proceeds were not detected.');
+    }
 
     const plan = ledgerSalePlan(stats);
     if (!plan.trackedQuantity) {
       throw new Error('None of the sold quantities matched open ledger lots.');
     }
+    if (!recovered && !plan.fullCoverage) {
+      throw new Error('Review the missing purchase lots before recording this sale.');
+    }
 
+    tradeCaptureIdForStats(stats, true);
     applyPlanAllocations(plan);
     const sale = buildSaleFromPlan(stats, plan, captureMethod);
     state.ledger.sales.unshift(sale);
@@ -6765,15 +6821,12 @@
   }
 
   function maybeAutoRecordCompletedTrade(stats) {
-    const completion = tradeCompletionState();
-    stats.tradeCompleted = completion.completed;
-    stats.tradeCompletionSource = completion.source;
-    if (!completion.completed || recordedSaleForStats(stats)) return null;
-    if (stats.tradeUnmatchedItems || optionalFiniteNumber(stats.tradeNetCash) === null) return null;
+    if (!confirmedLiveTradeSale(stats) || recordedSaleForStats(stats)) return null;
+    if (stats.tradeUnmatchedItems || !Number.isFinite(stats.tradeNetCash) || stats.tradeNetCash <= 0) return null;
     const plan = ledgerSalePlan(stats);
     if (!plan.fullCoverage) {
       if (plan.trackedQuantity > 0) {
-        stats.notes.push(`Completed trade detected, but ${plan.untrackedQuantity} sold item${plan.untrackedQuantity === 1 ? '' : 's'} are not covered by the ledger. Record manually after review.`);
+        stats.notes.push('Completed trade detected. Review missing purchase lots before recording this sale.');
       }
       return null;
     }
@@ -7141,8 +7194,8 @@
 
   function parseCombinedTradeItemRow(row) {
     const text = normalizeWhitespace(row?.innerText || '');
-    const markerCount = (text.match(/(?:\bx|×)\s*[\d,]+\b/gi) || []).length;
-    if (markerCount <= 1) return [];
+    const markers = [...text.matchAll(/(?:\bx|×)\s*([\d,]+)\b/gi)];
+    if (markers.length <= 1) return [];
 
     const matches = [];
     const catalogItems = Object.values(state.catalog.itemsByName || {})
@@ -7168,7 +7221,21 @@
         });
       }
     }
-    return matches.sort((a, b) => a.start - b.start);
+    // Torn can group multiple names in one mobile row. Preserve every quantity,
+    // including entries the catalog cannot identify, in the coverage check.
+    const byEnd = new Map(matches.map(item => [item.end, item]));
+    let start = 0;
+    return markers.map((marker) => {
+      const end = marker.index + marker[0].length;
+      const item = byEnd.get(end);
+      // A suffix match alone cannot identify a longer, uncatalogued name.
+      const completeName = item && item.start >= start && !text.slice(start, item.start).trim();
+      start = end;
+      return completeName ? item : {
+        row, annotationRow: null, fallbackCombined: true, name: '', itemId: null,
+        quantity: parseNumber(marker[1]),
+      };
+    });
   }
 
   function parseTradeItemsFromRow(row) {
@@ -7240,33 +7307,31 @@
   }
 
 
+  function tradeProfileId(link) {
+    const href = normalizeHttpUrl(link.href);
+    if (!isTornPageUrl(href)) return null;
+    const url = new URL(href);
+    const ids = url.searchParams.getAll('XID');
+    if (url.pathname !== '/profiles.php' || ids.length !== 1 || !/^[1-9]\d*$/.test(ids[0])) return null;
+    const id = Number(ids[0]);
+    return Number.isSafeInteger(id) ? id : null;
+  }
+
+  function tradeParticipantKey(value) {
+    return normalizeWhitespace(value).toLowerCase();
+  }
+
   function tradeSideIdentity(side) {
+    // A name copied from the book, chat or another trade is not proof of a player ID.
     const name = cleanTradeParticipantName(side?.heading);
-    const nameKey = normalizeName(name);
-    const roots = [side?.element, document].filter(Boolean);
-    let userId = null;
-    let profileUrl = '';
-    let bannerUrl = '';
-    for (const root of roots) {
-      const anchors = [...root.querySelectorAll?.('a[href*="profiles.php" i],a[href*="trade.php" i]') || []];
-      for (const anchor of anchors) {
-        const anchorText = normalizeName(anchor.innerText || anchor.textContent || '');
-        if (nameKey && anchorText && !anchorText.includes(nameKey)) continue;
-        const candidateId = userIdFromUrl(anchor.href);
-        if (!candidateId) continue;
-        userId = candidateId;
-        if (/profiles\.php/i.test(anchor.href)) profileUrl = normalizeHttpUrl(anchor.href);
-        break;
-      }
-      if (userId) break;
-    }
-    const saved = state.traders.find((trader) =>
-      (userId && trader.userId === userId) || trader.normalizedName === nameKey
-    );
-    if (!userId) userId = saved?.userId || null;
-    if (!profileUrl) profileUrl = saved?.profileUrl || (userId ? `https://www.torn.com/profiles.php?XID=${userId}` : '');
-    bannerUrl = saved?.bannerUrl || '';
-    return { name, userId, profileUrl, bannerUrl };
+    const heading = side?.element?.querySelector('.title-black')
+      || side?.element?.querySelector('[role="heading"], h2, h3, h4, h5');
+    const profiles = [...heading?.querySelectorAll('a[href*="profiles.php" i]') || []].filter(visibleElement);
+    const link = profiles.length === 1 && name
+      && tradeParticipantKey(profiles[0].innerText) === tradeParticipantKey(name) ? profiles[0] : null;
+    const userId = link ? tradeProfileId(link) : null;
+    const saved = currentTradeTrader({ tradeCounterparty: name, tradeCounterpartyId: userId });
+    return { name, userId, profileUrl: userId ? link.href : '', bannerUrl: saved?.bannerUrl || '' };
   }
 
   const TRADE_EXIT_FAVORITES_STORAGE_KEY = 'tornscripture-imm-favorite-traders-v1';
@@ -7439,7 +7504,9 @@
         traderId: normalizeWhitespace(raw.traderId),
         traderName: normalizeWhitespace(raw.traderName),
         userId: Number(raw.userId) > 0 ? Number(raw.userId) : null,
-        armedAt: Number(raw.armedAt) || Date.now(),
+        armedAt: Number(raw.armedAt) || 0,
+        verifiedTradeId: normalizeWhitespace(raw.verifiedTradeId),
+        verifiedUntil: Number(raw.verifiedUntil) || 0,
         expiresAt: Number(raw.expiresAt),
         tradeUrl: normalizeHttpUrl(raw.tradeUrl),
       };
@@ -7479,13 +7546,47 @@
   }
 
   function pricedTradeArmedTrader(session = loadPricedTradeSession()) {
-    if (!session) return null;
-    const wantedName = normalizeName(session.traderName);
-    return state.traders.find((trader) =>
-      (session.traderId && trader.id === session.traderId)
-      || (session.userId && Number(trader.userId) === Number(session.userId))
-      || (wantedName && trader.normalizedName === wantedName)
-    ) || null;
+    if (!session?.traderId || !session.userId) return null;
+    const matches = state.traders.filter(trader => trader.id === session.traderId);
+    if (matches.length !== 1) return null;
+    const trader = currentTradeTrader({ tradeCounterparty: session.traderName, tradeCounterpartyId: session.userId });
+    return trader === matches[0] ? trader : null;
+  }
+
+  // The existing manual selection may carry one verified trade into its picker.
+  // Never infer an ID from the URL's inserter, a saved name or a recent click.
+  function verifyArmedTradeEditor(id, columns, signals, step) {
+    const session = loadPricedTradeSession();
+    if (!session?.userId || !isTornPageUrl(location.href) || location.pathname !== '/trade.php'
+      || (session.verifiedTradeId && session.verifiedTradeId !== id)) return;
+    const trader = pricedTradeArmedTrader(session);
+    if (!trader) return;
+    const owner = columns.find(column => signals.controls.every(link => column.contains(link)));
+    if (!owner) return;
+    const partner = columns.find(column => column !== owner);
+    const heading = partner.querySelector('.title-black');
+    if (!heading || !visibleElement(heading)) return;
+    const name = tradeParticipantKey(cleanTradeParticipantName(heading.innerText));
+    const links = [...heading.querySelectorAll('a[href*="profiles.php" i]')];
+    let conflictingNotice = false;
+    if (step === 'initiatetrade') {
+      for (const node of signals.noticeNodes) {
+        const message = tradeParticipantKey(node.innerText);
+        if (!message.startsWith('trade has been initiated with ')) continue;
+        if (!message.startsWith('trade has been initiated with ' + name + '.')) conflictingNotice = true;
+        links.push(...node.querySelectorAll('a[href*="profiles.php" i]'));
+      }
+    }
+    const profiles = [...new Set(links)].filter(visibleElement);
+    if (!name || conflictingNotice || name !== tradeParticipantKey(trader.name)
+      || profiles.some(link => tradeProfileId(link) !== session.userId || tradeParticipantKey(link.innerText) !== name)) {
+      if (session.verifiedTradeId === id) savePricedTradeSession(null);
+      return;
+    }
+    if (!profiles.length && session.verifiedTradeId !== id) return;
+    const until = Math.min(session.expiresAt, session.armedAt + 15 * 60000, state.tradeDeadline?.at ?? Infinity);
+    if (until <= Date.now() || (session.verifiedTradeId === id && session.verifiedUntil <= until)) return;
+    savePricedTradeSession({ ...session, verifiedTradeId: id, verifiedUntil: until });
   }
 
   function startPricedTrade(trader) {
@@ -7743,42 +7844,37 @@
 
   function pricedTradeVerification(stats) {
     const session = loadPricedTradeSession();
-    if (!session) return { status: 'inactive', session: null, trader: null, currentTrader: null, verificationSource: '' };
     const trader = pricedTradeArmedTrader(session);
-    if (!trader) return { status: 'missing-trader', session, trader: null, currentTrader: null, verificationSource: '' };
     const currentTrader = currentTradeTrader(stats);
-    const counterpartyId = Number(stats?.tradeCounterpartyId) > 0 ? Number(stats.tradeCounterpartyId) : null;
-    const counterpartyName = normalizeName(stats?.tradeCounterparty);
-    const idMatches = Boolean(
-      counterpartyId
-      && Number(trader.userId) > 0
-      && Number(trader.userId) === counterpartyId
-    );
-    const nameMatches = Boolean(counterpartyName && trader.normalizedName === counterpartyName);
-    const currentMatches = Boolean(currentTrader && currentTrader.id === trader.id);
-    if (!counterpartyId && !counterpartyName && !currentTrader) {
-      const picker = pricedTradePickerEvidence();
-      const recentHandoff = Date.now() - Number(session.armedAt || 0) <= 15 * 60 * 1000;
-      const tornHost = /(^|\.)torn\.com$/i.test(location.hostname);
-      if (picker.active && recentHandoff && tornHost) {
-        return {
-          status: 'verified',
-          session,
-          trader,
-          currentTrader: null,
-          verificationSource: 'armed-picker',
-        };
-      }
-      return { status: 'waiting', session, trader, currentTrader: null, verificationSource: '' };
+    const result = (status, verificationSource = '') => ({ status, session, trader, currentTrader, verificationSource });
+    if (!session) return result('inactive');
+    if (!trader) return result('missing-trader');
+
+    const step = tradeRouteStep();
+    const id = tradeIdFromLocation();
+    const name = tradeParticipantKey(stats?.tradeCounterparty);
+    const player = Number(stats?.tradeCounterpartyId);
+    if ((player && player !== session.userId) || (name && name !== tradeParticipantKey(trader.name))
+      || (id && stats?.tradeId && id !== String(stats.tradeId))
+      || (id && session.verifiedTradeId && id !== session.verifiedTradeId)) {
+      return result('mismatch', 'live-mismatch');
     }
-    const verified = idMatches || nameMatches || currentMatches;
-    return {
-      status: verified ? 'verified' : 'mismatch',
-      session,
-      trader,
-      currentTrader,
-      verificationSource: verified ? 'live-counterparty' : 'live-mismatch',
-    };
+    if (!id || !session.userId || stats?.tradeCompleted || !isTornPageUrl(location.href) || location.pathname !== '/trade.php'
+      || ['stale', 'expired', 'unavailable', 'history', 'completed', 'trade-list', 'no-trades'].includes(stats?.tradeStage)
+      || (state.tradeDeadline?.id === id && state.tradeDeadline.at <= Date.now())) return result('waiting');
+
+    if (step === 'add' && stats?.tradeStage === 'item-picker' && stats.tradePickerId === id) {
+      const now = Date.now();
+      if (id === session.verifiedTradeId && nativeTradeUrlId(location.href, 'add') === id
+        && session.armedAt <= now && now < session.verifiedUntil
+        && now - session.armedAt < 15 * 60000 && pricedTradePickerEvidence().active) {
+        return result('verified', 'armed-picker');
+      }
+    } else if (step === 'view' && stats?.tradeId === id && currentTrader === trader
+      && nativeTradeUrlId(location.href, 'view') === id) {
+      return result('verified', 'live-counterparty');
+    }
+    return result('waiting');
   }
 
   function pricedTradePanelExpanded() {
@@ -8389,21 +8485,21 @@
           ? '⚠ PRICED TRADE MISMATCH'
           : '⚠ PRICED TRADE TRADER MISSING';
     const compactDetail = verification.status === 'verified'
-      ? `${formatInteger(count)} captured · ${freshness.ageLabel} · ${verification.verificationSource === 'armed-picker' ? 'armed handoff' : 'live verified'}`
+      ? `${formatInteger(count)} captured · ${freshness.ageLabel} · ${verification.verificationSource === 'armed-picker' ? 'verified trade ID' : 'live verified'}`
       : verification.status === 'waiting'
-        ? `${formatInteger(count)} captured · waiting for Torn participant data`
+        ? `${formatInteger(count)} captured · waiting for a verified trade`
         : verification.status === 'mismatch'
-          ? `Armed for ${trader?.name || verification.session?.traderName} · wrong counterparty`
-          : 'Trader Book entry missing · no prices applied';
+          ? `Armed for ${trader?.name || verification.session?.traderName} · trade or player ID mismatch`
+          : 'Check Trader Book identity · no prices applied';
     const detail = verification.status === 'verified'
       ? verification.verificationSource === 'armed-picker'
-        ? `${formatInteger(priced)}/${formatInteger(decorated)} visible addable items priced · armed picker handoff · ${formatInteger(count)} captured prices · ${freshness.ageLabel}`
+        ? `${formatInteger(priced)}/${formatInteger(decorated)} visible addable items priced · verified trade ID · ${formatInteger(count)} captured prices · ${freshness.ageLabel}`
         : `${formatInteger(priced)}/${formatInteger(decorated)} visible addable items priced · live counterparty verified · ${formatInteger(count)} captured prices · ${freshness.ageLabel}`
       : verification.status === 'waiting'
-        ? `${formatInteger(count)} captured prices ready · waiting for Torn to identify the other participant`
+        ? `${formatInteger(count)} captured prices ready · open the matching trade to verify the participant`
         : verification.status === 'mismatch'
-          ? `Armed for ${trader?.name || verification.session?.traderName}; this trade is with ${verification.currentTrader?.name || 'someone else'}. No prices were applied.`
-          : 'The armed trader is no longer present in Trader Book. No prices were applied.';
+          ? 'This trade or participant does not match the verified selection. No prices were applied.'
+          : 'The selected Trader Book entry or player ID is missing, changed or ambiguous. No prices were applied.';
     panel.innerHTML = `<button type="button" class="tsimm-priced-trade-summary" data-tsimm-action="priced-trade-toggle" aria-expanded="${expanded ? 'true' : 'false'}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(compactDetail)}</span><small>${escapeHtml(detail)}</small></button><button type="button" class="tsimm-priced-trade-clear" data-tsimm-action="priced-trade-clear">CLEAR</button>`;
   }
 
@@ -8788,6 +8884,9 @@
   function applyPricedTradeInventoryBadges(stats) {
     syncPricedTradePickerObserver();
     const verification = pricedTradeVerification(stats);
+    if (verification.verificationSource === 'armed-picker') {
+      scheduleFastScan(verification.session.verifiedUntil - Date.now());
+    }
     if (verification.status === 'inactive') {
       clearPricedTradeAnnotations();
       return;
@@ -8821,12 +8920,11 @@
 
 
   function currentTradeTrader(stats) {
-    const counterpartyId = Number(stats?.tradeCounterpartyId) > 0 ? Number(stats.tradeCounterpartyId) : null;
-    const counterpartyName = normalizeName(stats?.tradeCounterparty);
-    return state.traders.find((trader) =>
-      (counterpartyId && Number(trader.userId) === counterpartyId)
-      || (counterpartyName && trader.normalizedName === counterpartyName)
-    ) || null;
+    const id = Number(stats?.tradeCounterpartyId);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const matches = state.traders.filter(trader => Number(trader.userId) === id);
+    const name = tradeParticipantKey(stats?.tradeCounterparty);
+    return matches.length === 1 && (!name || tradeParticipantKey(matches[0].name) === name) ? matches[0] : null;
   }
 
   function tradeExitVerdictLabel(status) {
@@ -8848,6 +8946,13 @@
 
   function buildTradeExitAudit(stats) {
     const items = Array.isArray(stats?.tradeItems) ? stats.tradeItems : [];
+    const unpriced = Number(stats?.tradeUnmatchedItems || 0);
+    const totalTypes = items.length + unpriced;
+    // Never attribute a whole bundle to the one recognized line, or treat
+    // receipt cash as a fresh quote. A log route alone does not prove finality.
+    const paused = stats?.tradeCompleted || tradeRouteStep() === 'logview' ? 'history'
+      : unpriced ? 'incomplete'
+        : stats?.tradeIncomingItemRows ? 'mixed' : null;
     const favoriteRefs = tradeExitFavoriteRefs();
     const favoriteTraders = state.traders.filter((trader) => tradeExitTraderIsFavorite(trader, favoriteRefs));
     const currentTrader = currentTradeTrader(stats);
@@ -8860,6 +8965,7 @@
     });
     const liveSingleItem = items.length === 1
       && Number.isFinite(stats?.tradeNetCash)
+      && stats.tradeNetCash > 0
       && Number(items[0]?.quantity) > 0;
     const auditItems = [];
     let actionableTypes = 0;
@@ -8875,7 +8981,7 @@
     let unknownCount = 0;
     const minimumSwitchGain = Math.max(0, Number(state.settings.tradeExitMinimumSwitchGain) || 0);
 
-    for (const item of items) {
+    for (const item of paused ? [] : items) {
       const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
       const catalog = catalogItemFor(item.name, item.itemId);
       const targetEach = Math.max(0, Number(item.targetEach) || traderPayout(catalog?.marketPrice || item.marketPrice));
@@ -9030,14 +9136,11 @@
       });
     }
 
-    const totalTypes = items.length;
-    const fullCoverage = totalTypes > 0
-      && actionableTypes === totalTypes
-      && Number(stats?.tradeUnmatchedItems || 0) === 0;
+    const fullCoverage = !paused && totalTypes > 0 && actionableTypes === totalTypes;
     const netCash = Number.isFinite(stats?.tradeNetCash) ? Number(stats.tradeNetCash) : null;
     const offerVsBest = fullCoverage && netCash !== null ? netCash - bestKnownTotal : null;
     const potentialLeftBehind = offerVsBest === null ? null : Math.max(0, -offerVsBest);
-    const overallStatus = betterElsewhereCount + npcBetterCount > 0
+    const overallStatus = paused || (betterElsewhereCount + npcBetterCount > 0
       ? 'review'
       : staleCount > 0
         ? 'stale'
@@ -9045,8 +9148,11 @@
           ? 'unknown'
           : totalTypes > 0
             ? 'sell-here'
-            : 'empty';
+            : 'empty');
     const overallLabel = {
+      incomplete: 'Price all items to compare exits.',
+      history: 'Past trade. Live exit comparison is off.',
+      mixed: 'Items on both sides. Cash alone cannot price this trade.',
       review: `${betterElsewhereCount + npcBetterCount} route${betterElsewhereCount + npcBetterCount === 1 ? '' : 's'} to review`,
       stale: 'Refresh captured prices',
       unknown: 'Incomplete exit coverage',
@@ -9236,13 +9342,96 @@
     }
   }
 
+  // A placeholder can explain an empty offer. It cannot establish a cash
+  // amount, participant identity, or completion for the Ledger.
+  function tradeOfferPresent(column, sides) {
+    const rows = [...column.querySelectorAll('ul.cont > li')];
+    const side = sides.find(candidate => candidate.element === column);
+    if (side?.rowCount || cashFromTradeSide(side) > 0) return true;
+    if (rows.length !== 3) return null;
+    const labels = rows.map(row => normalizeWhitespace(row.innerText));
+    if (rows.every((row, index) => row.classList.contains('empty') && !labels[index])) return false;
+    if (/^no money in trade$/i.test(labels[0]) && /^no items in trade$/i.test(labels[1])
+      && /^no properties in trade$/i.test(labels[2])) return false;
+    return null;
+  }
+
+  function tradeCountdownElapsed(id, frame, notices) {
+    // Torn can leave the original countdown unchanged for hours. Measure
+    // from the first observation, even if Scan page is pressed repeatedly.
+    const lines = [...notices, ...String(frame.innerText || '').split('\n')];
+    const durations = new Set();
+    for (const line of lines) {
+      const match = normalizeWhitespace(line).match(/^this trade expires in (?:(\d{1,2}) hours?(?: and (\d{1,2}) minutes?)?|(\d{1,2}) minutes?)[.!]?$/i);
+      if (!match) continue;
+      const minutes = Number(match[2] || match[3] || 0);
+      if (minutes < 60) durations.add(Number(match[1] || 0) * 60 + minutes);
+    }
+    const now = Date.now();
+    if (state.tradeDeadline?.id !== id) state.tradeDeadline = null;
+    if (durations.size === 1) {
+      const at = now + [...durations][0] * 60000;
+      if (!state.tradeDeadline || at < state.tradeDeadline.at) state.tradeDeadline = { id, at };
+    }
+    if (!state.tradeDeadline) return false;
+    if (now >= state.tradeDeadline.at) return true;
+    // The normal debounced scanner also wakes on visibility changes.
+    scheduleFastScan(state.tradeDeadline.at - now);
+    return false;
+  }
+
+  function tradeDisplayStage(sides, completion, signals) {
+    const { frame, controls, notices, noticeStage } = signals;
+    if (noticeStage) return noticeStage;
+    if (completion.completed) return 'completed';
+    const step = completion.routeStep;
+    if (step === 'logview') return 'history';
+    if (step !== 'view' && step !== 'initiatetrade') return null;
+    if (!controls.length) return null;
+    const ids = controls.map(link => nativeTradeUrlId(link.getAttribute('href'), 'add'));
+    const id = tradeIdFromLocation(ids[0]);
+    if (!id || ids.some(value => value !== id)) return sides.length >= 2 ? 'stale' : null;
+    if (tradeCountdownElapsed(id, frame, notices)) return 'stale';
+    const columns = [...frame.querySelectorAll('.user.left, .user.right')].filter(visibleElement);
+    if (columns.length !== 2 || columns[0] === columns[1]
+      || !['left', 'right'].every(key => columns.some(column => column.className.split(/\s+/).includes(key)))) return null;
+    const offers = columns.map(column => tradeOfferPresent(column, sides));
+    if (offers.includes(null) || !sides.length) return null;
+    verifyArmedTradeEditor(id, columns, signals, step);
+    return ['open-empty', 'one-sided', 'two-sided'][offers.filter(Boolean).length];
+  }
+
   function scanTrade(stats) {
     const sides = tradeSideCandidates();
     stats.tradeSideCandidates = sides.length;
+    const signals = tradePageSignals();
+    const completion = tradeCompletionState(signals);
+    stats.tradeCompleted = completion.completed;
+    stats.tradeCompletionSource = completion.source || null;
+    stats.tradeStage = tradeDisplayStage(sides, completion, signals);
+    if (['expired', 'unavailable', 'stale', 'completed'].includes(stats.tradeStage)) {
+      const boundId = loadPricedTradeSession()?.verifiedTradeId;
+      if (boundId && boundId === tradeIdFromLocation()) savePricedTradeSession(null);
+    }
+    if (signals.noticeStage || stats.tradeStage === 'stale') {
+      stats.tradeStatus = stats.tradeStage;
+      return;
+    }
+    // The item picker has no trade sides. Never pass another screen's scan
+    // (including a verified counterparty or cash offer) into its badge renderer.
+    if (completion.routeStep === 'add' && !completion.completed && !signals.frame && signals.idle
+      && loadPricedTradeSession() && pricedTradePickerEvidence().active) {
+      stats.tradeStage = 'item-picker';
+      stats.tradePickerId = nativeTradeUrlId(location.href, 'add') || null;
+      stats.tradeStatus = 'pending';
+      applyPricedTradeInventoryBadges(stats);
+      return;
+    }
     if (sides.length < 2) {
-      const completion = tradeCompletionState();
-      stats.tradeCompleted = completion.completed;
-      stats.tradeCompletionSource = completion.source || null;
+      if (stats.tradeStage === 'open-empty' || stats.tradeStage === 'one-sided') {
+        stats.tradeStatus = stats.tradeStage === 'open-empty' ? 'empty' : 'pending';
+        return;
+      }
       if (completion.completed && hydrateStatsFromPendingTradeSale(stats)) {
         applyLedgerSalePreview(stats);
         return;
@@ -9251,11 +9440,6 @@
       stats.notes.push(completion.completed
         ? 'Completed trade detected, but no preserved live-sale snapshot matched this trade.'
         : 'Trade sides were not recognized. Copy diagnostics from the live trade page.');
-      const previous = state.lastScan;
-      const currentTradeId = tradeIdFromLocation() || null;
-      const sameTrade = previous?.pageType === 'trade'
-        && (!currentTradeId || !previous.tradeId || String(previous.tradeId) === String(currentTradeId));
-      if (sameTrade && loadPricedTradeSession()) applyPricedTradeInventoryBadges(previous);
       return;
     }
 
@@ -9270,32 +9454,29 @@
     stats.tradeCounterpartyId = counterpartyIdentity.userId || null;
     stats.tradeCounterpartyProfileUrl = counterpartyIdentity.profileUrl || '';
     stats.tradeCounterpartyBannerUrl = counterpartyIdentity.bannerUrl || '';
-    const completion = tradeCompletionState();
-    stats.tradeCompleted = completion.completed;
-    stats.tradeCompletionSource = completion.source || null;
+    if (stats.tradeStage === 'open-empty') {
+      stats.tradeStatus = 'empty';
+      return;
+    }
     if (!mySide || !otherSide) {
       stats.tradeStatus = 'incomplete';
       stats.notes.push('Could not determine both sides of the trade.');
-      const previous = state.lastScan;
-      const currentTradeId = tradeIdFromLocation() || null;
-      const sameTrade = previous?.pageType === 'trade'
-        && (!currentTradeId || !previous.tradeId || String(previous.tradeId) === String(currentTradeId));
-      if (sameTrade && loadPricedTradeSession()) applyPricedTradeInventoryBadges(previous);
       return;
     }
 
     const parsed = tradeItemRowElements(mySide).flatMap(parseTradeItemsFromRow);
     stats.tradeItemRows = parsed.length;
+    stats.tradeIncomingItemRows = otherSide.rowCount;
     const matched = [];
     const unmatched = [];
     for (const item of parsed) {
       const catalog = catalogItemFor(item.name, item.itemId);
-      if (catalog) {
+      if (Number.isFinite(catalog?.marketPrice) && catalog.marketPrice > 0) {
         const enriched = { ...item, catalog };
         matched.push(enriched);
         addTradeItemBadge(enriched);
       } else {
-        unmatched.push({ name: item.name, quantity: item.quantity, itemId: item.itemId });
+        unmatched.push({ name: item.name || 'Unidentified item', quantity: item.quantity, itemId: item.itemId });
       }
     }
     if (parsed.some((item) => item.fallbackCombined)) {
@@ -9307,11 +9488,14 @@
     })));
     const traderCash = cashFromTradeSide(otherSide);
     const myCash = cashFromTradeSide(mySide);
-    const netCash = Number.isFinite(traderCash)
-      ? traderCash - (Number.isFinite(myCash) ? myCash : 0)
+    // The ledger consumes net cash as the entire sale proceeds. Keep both
+    // cash fields visible, but do not value incoming goods at zero.
+    const netCash = !stats.tradeIncomingItemRows && Number.isFinite(traderCash) && Number.isFinite(myCash)
+      ? traderCash - myCash
       : null;
-    const difference = Number.isFinite(netCash) ? netCash - totals.targetTotal : null;
-    const effectivePercent = Number.isFinite(netCash) && totals.marketTotal > 0
+    const comparable = matched.length > 0 && !unmatched.length && Number.isFinite(netCash) && netCash > 0;
+    const difference = comparable ? netCash - totals.targetTotal : null;
+    const effectivePercent = comparable && totals.marketTotal > 0
       ? netCash / totals.marketTotal * 100
       : null;
 
@@ -9345,9 +9529,15 @@
     } else if (unmatched.length) {
       stats.tradeStatus = 'incomplete';
       stats.notes.push(`${unmatched.length} trade item${unmatched.length === 1 ? '' : 's'} could not be priced, so the total is incomplete.`);
-    } else if (!Number.isFinite(traderCash)) {
+    } else if (stats.tradeIncomingItemRows) {
+      stats.tradeStatus = 'incomplete';
+      stats.notes.push('The other player is also offering items. Cash comparisons are unavailable.');
+    } else if (!Number.isFinite(myCash)) {
+      stats.tradeStatus = 'incomplete';
+      stats.notes.push('Your cash amount is unknown. Waiting for both sides of the trade.');
+    } else if (!Number.isFinite(traderCash) || netCash <= 0) {
       stats.tradeStatus = 'pending';
-      stats.notes.push('Your 99% target is ready; no cash offer was detected on the trader side yet.');
+      stats.notes.push('No positive net payment detected. The sale estimate is unavailable.');
     } else if (difference >= 0) {
       stats.tradeStatus = 'good';
     } else {
@@ -10435,6 +10625,7 @@
   }
 
   function scanPage() {
+    clearTimeout(state.scanTimer);
     state.scanTimer = null;
     state.scanDueAt = 0;
     state.lastScanStartedAt = Date.now();
@@ -10477,8 +10668,17 @@
     if (isInventory) stats.notes.push('Inventory page ready. Open Reconcile to check the dedicated API key and compare holdings.');
     if (isPriceCapturePage) stats.notes.push('Trader capture is armed. Use Capture this page after the pricing or receipt content finishes loading.');
     stats.scannedAt = new Date().toISOString();
-    if (!catalogCount()) stats.notes.push('No catalog values cached. Press Sync values.');
-    if (stats.categoryCandidates && !stats.categoryMatched) {
+    const hasCatalog = catalogCount() > 0;
+    if (!hasCatalog) {
+      const detected = [
+        [stats.categoryCandidates, 'market tile'],
+        [stats.listingCandidates, 'listing row'],
+        [stats.overseasCandidates, 'shop row'],
+      ].filter(([count]) => count > 0)
+        .map(([count, label]) => `${formatInteger(count)} ${label}${count === 1 ? '' : 's'}`);
+      const prefix = detected.length ? `Detected ${detected.join(', ')}. ` : '';
+      stats.notes.push(`${prefix}No catalog values cached. Press Sync values.`);
+    } else if (stats.categoryCandidates && !stats.categoryMatched) {
       stats.notes.push('Category tiles were found, but their names did not match the cached catalog.');
     }
     if (stats.listingMarketValue && !stats.listingCandidates) {
@@ -10487,14 +10687,14 @@
     if (stats.listingCandidates && !stats.listingMarketValue) {
       if (stats.listingMarketValueSource === 'page-transition') {
         stats.notes.push('The Item Market page is still switching items; IMM is waiting for the visible item name to match the URL.');
-      } else {
+      } else if (hasCatalog) {
         stats.notes.push('Listing rows were found, but no market value could be resolved from the page or cached item ID.');
       }
     }
     if (stats.listingMarketValueSource === 'catalog-item-id') {
       stats.notes.push('The compact listing page hid Value; IMM used the cached catalog value for the itemID in the URL.');
     }
-    if (isOverseas && stats.overseasCandidates && !stats.overseasMatched) {
+    if (hasCatalog && isOverseas && stats.overseasCandidates && !stats.overseasMatched) {
       stats.notes.push('Overseas shop rows were found, but their item names did not match the cached catalog.');
     }
     if (isOverseas && stats.overseasDetectedLoad === null) {
@@ -15591,6 +15791,10 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
   function tradeExitAuditHtml(stats) {
     const audit = stats?.tradeExitAudit;
     if (!state.settings.showTradeExitAudit || !audit || stats.pageType !== 'trade') return '';
+    if (['incomplete', 'history', 'mixed'].includes(audit.overallStatus)) {
+      return `<div class="tsimm-trade-exit-audit"><strong>🧭 Trade Exit Audit</strong>
+        <div class="tsimm-trade-exit-empty">${escapeHtml(audit.overallLabel)}</div></div>`;
+    }
     const showAll = state.settings.tradeExitShowAllItems === true;
     const problemItems = audit.items.filter((item) => !['sell-here', 'close-enough'].includes(item.status));
     const visibleItems = showAll ? audit.items : problemItems;
@@ -15673,9 +15877,33 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     `;
   }
 
+  function tradeStageOnly(stats) {
+    return ['expired', 'unavailable', 'no-trades', 'trade-list', 'item-picker', 'stale', 'open-empty'].includes(stats.tradeStage)
+      || (stats.tradeStage === 'one-sided' && stats.tradeSideCandidates < 2);
+  }
+
   function tradeSummaryHtml(stats) {
     if (stats.pageType !== 'trade') return '';
+    const stageLabel = {
+      'open-empty': '🟡 Trade open — Neither party has added an offer yet.',
+      'one-sided': 'Trade open — One party has added an offer.',
+      'two-sided': 'Trade open — Both parties have added offers.',
+      history: 'Trade history',
+      completed: 'Trade completed',
+      expired: 'Trade expired. Live exit comparison is off.',
+      unavailable: 'Trade unavailable. It may have expired.',
+      'no-trades': 'No active trades.',
+      'trade-list': 'Open a trade to inspect its offers.',
+      'item-picker': 'Selecting items. Return to the trade to compare offers.',
+      stale: 'Trade status may be out of date. Check Trades.',
+    }[stats.tradeStage];
+    const stageNotice = stageLabel ? `<div class="tsimm-note">${escapeHtml(stageLabel)}</div>` : '';
+    if (tradeStageOnly(stats)) return stageNotice;
     const status = stats.tradeStatus || 'incomplete';
+    const partial = stats.tradeUnmatchedItems > 0;
+    const priced = stats.tradeMatchedItems;
+    const total = priced + stats.tradeUnmatchedItems;
+    const unavailable = status === 'incomplete' || status === 'empty' ? 'Unavailable' : 'Pending';
     const statusLabel = {
       good: '99% protected',
       loss: 'under target',
@@ -15683,7 +15911,8 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       incomplete: 'incomplete',
       empty: 'no items',
     }[status] || status;
-    const netCashText = Number.isFinite(stats.tradeNetCash) ? formatMoney(stats.tradeNetCash) : 'Not detected';
+    const cashKnown = Number.isFinite(stats.tradeTraderCash) && Number.isFinite(stats.tradeMyCash);
+    const netCashText = cashKnown ? formatMoney(stats.tradeTraderCash - stats.tradeMyCash) : 'Not detected';
     const diffClass = status === 'good'
       ? 'tsimm-trade-diff-good'
       : status === 'loss'
@@ -15691,13 +15920,13 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
         : 'tsimm-trade-diff-pending';
     const differenceText = Number.isFinite(stats.tradeDifference)
       ? `${stats.tradeDifference >= 0 ? '+' : ''}${formatMoney(stats.tradeDifference)}`
-      : 'Pending';
+      : unavailable;
     const effectiveText = Number.isFinite(stats.tradeEffectivePercent)
       ? formatPercent(stats.tradeEffectivePercent)
-      : 'Pending';
+      : unavailable;
     const coverageText = stats.tradeLedgerRequestedQuantity
       ? `${formatInteger(stats.tradeLedgerTrackedQuantity)}/${formatInteger(stats.tradeLedgerRequestedQuantity)}`
-      : 'No ledger match';
+      : status === 'incomplete' ? 'Unavailable' : 'No ledger match';
     const saleProfitValue = optionalFiniteNumber(stats.tradeSaleProfit);
     const saleProfitText = saleProfitValue === null
       ? 'Incomplete'
@@ -15705,32 +15934,36 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     const saleProfitClass = saleProfitValue === null
       ? 'tsimm-trade-diff-pending'
       : (saleProfitValue >= 0 ? 'tsimm-trade-diff-good' : 'tsimm-trade-diff-loss');
-    const saleProfitLabel = stats.tradeLedgerFullCoverage ? 'Actual sale profit' : 'Tracked sale profit';
+    const saleProfitLabel = stats.tradeSaleRecorded
+      ? (stats.tradeLedgerFullCoverage ? 'Actual sale profit' : 'Tracked sale profit')
+      : (stats.tradeLedgerFullCoverage ? 'Estimated sale profit' : 'Estimated tracked profit');
     const saleStateText = stats.tradeSaleRecorded
       ? 'Recorded'
-      : (stats.tradeCompleted ? 'Completed, not recorded' : 'Preview');
+      : stats.tradeCompleted ? 'Completed, not recorded'
+        : stats.tradeStage === 'history' ? 'History only' : 'Preview';
     const itemLines = state.settings.showTradeItemBreakdown
       ? [
           ...stats.tradeItems.map((item) => `<div class="tsimm-trade-item-line"><span>${escapeHtml(item.name)} × ${escapeHtml(formatInteger(item.quantity))}</span><strong>Ⓣ ${escapeHtml(formatMoney(item.targetTotal))}</strong></div>`),
           ...stats.tradeUnmatched.map((item) => `<div class="tsimm-trade-item-line tsimm-trade-unmatched"><span>Unmatched: ${escapeHtml(item.name)} × ${escapeHtml(formatInteger(item.quantity))}</span><strong>?</strong></div>`),
         ].join('')
       : '';
-    const canRecord = !stats.tradeSaleRecorded
+    const canRecord = !stats.tradeSaleRecorded && stats.tradeLedgerFullCoverage && confirmedLiveTradeSale(stats)
       && stats.tradeMatchedItems > 0
       && !stats.tradeUnmatchedItems
-      && optionalFiniteNumber(stats.tradeNetCash) !== null
+      && Number.isFinite(stats.tradeNetCash) && stats.tradeNetCash > 0
       && stats.tradeLedgerTrackedQuantity > 0;
     return `
       <div class="tsimm-trade-card tsimm-trade-${escapeHtml(status)}">
+        ${stageNotice}
         <div class="tsimm-trade-title"><strong>🤝 Trade manifest</strong><span>${escapeHtml(statusLabel)}</span></div>
         <div class="tsimm-trade-grid">
-          <span>Your item types</span><strong>${formatInteger(stats.tradeMatchedItems)}${stats.tradeUnmatchedItems ? ` + ${formatInteger(stats.tradeUnmatchedItems)} unmatched` : ''}</strong>
-          <span>Ⓜ Full market value</span><strong>${formatMoney(stats.tradeMarketTotal)}</strong>
-          <span>Ⓣ Required trader payout</span><strong>${formatMoney(stats.tradeTargetTotal)}</strong>
+          <span>Your item types</span><strong>${formatInteger(priced)} of ${formatInteger(total)} priced</strong>
+          <span>Ⓜ ${partial ? 'Market subtotal' : 'Full market value'}</span><strong>${priced ? formatMoney(stats.tradeMarketTotal) : 'Unavailable'}</strong>
+          <span>Ⓣ ${partial ? '99% subtotal' : 'Required trader payout'}</span><strong>${priced ? formatMoney(stats.tradeTargetTotal) : 'Unavailable'}</strong>
           <span>Trader cash minus your cash</span><strong>${escapeHtml(netCashText)}</strong>
           <span>Difference from target</span><strong class="${diffClass}">${escapeHtml(differenceText)}</strong>
           <span>Effective payout</span><strong>${escapeHtml(effectiveText)}</strong>
-          <span>Ledger cost basis</span><strong>${formatMoney(stats.tradeLedgerCostBasis)}</strong>
+          <span>Ledger cost basis</span><strong>${stats.tradeLedgerTrackedQuantity ? formatMoney(stats.tradeLedgerCostBasis) : 'Unavailable'}</strong>
           <span>Ledger coverage</span><strong>${escapeHtml(coverageText)}</strong>
           <span>${escapeHtml(saleProfitLabel)}</span><strong class="${saleProfitClass}">${escapeHtml(saleProfitText)}</strong>
           <span>Ledger sale state</span><strong>${escapeHtml(saleStateText)}</strong>
@@ -15772,7 +16005,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     const notes = stats.notes.length
       ? stats.notes.map((note) => `<div class="tsimm-note">${escapeHtml(note)}</div>`).join('')
       : '';
-    const statusHtml = isTrade
+    const statusHtml = isTrade && tradeStageOnly(stats) ? '' : isTrade
       ? `<div class="tsimm-status">
           <div class="tsimm-stat"><strong>${formatInteger(stats.tradeMatchedItems)}</strong><span>priced</span></div>
           <div class="tsimm-stat"><strong class="${stats.tradeUnmatchedItems ? 'tsimm-loss-text' : ''}">${formatInteger(stats.tradeUnmatchedItems)}</strong><span>unmatched</span></div>
@@ -15822,7 +16055,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
           <label><input type="checkbox" data-tsimm-quick-max-override ${state.quickMaxOverrideArmed ? 'checked' : ''}> 1-tap</label>
         </div>`
       : '';
-    const tradeControls = isTrade
+    const tradeControls = isTrade && !tradeStageOnly(stats)
       ? `<div class="tsimm-controls"><label>Your trade side</label><select data-tsimm-setting="tradeSidePreference">
           <option value="auto" ${state.settings.tradeSidePreference === 'auto' ? 'selected' : ''}>Auto detect</option>
           <option value="left" ${state.settings.tradeSidePreference === 'left' ? 'selected' : ''}>Left</option>
@@ -15915,21 +16148,20 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
         });
       } else if (action === 'trade-record-sale') {
         const stats = state.lastScan;
-        const plan = ledgerSalePlan(stats);
-        if (!plan.trackedQuantity) {
-          toast('No open ledger lots matched this trade.');
+        if (!confirmedLiveTradeSale(stats)) {
+          toast('Check Trades. Completion could not be verified for this trade.');
           return;
         }
-        const profitText = Number.isFinite(plan.realizedProfit)
-          ? `${plan.realizedProfit >= 0 ? '+' : ''}${formatMoney(plan.realizedProfit)}`
-          : `${plan.trackedProfit >= 0 ? '+' : ''}${formatMoney(plan.trackedProfit)} tracked profit`;
-        const coverageWarning = plan.fullCoverage
-          ? ''
-          : `\n\nWarning: ${plan.untrackedQuantity} sold item${plan.untrackedQuantity === 1 ? '' : 's'} are not covered by the ledger.`;
-        if (confirm(`Record this completed trade sale?\n\nLedger cost basis: ${formatMoney(plan.trackedCostBasis)}\nSale profit: ${profitText}${coverageWarning}`)) {
+        const plan = ledgerSalePlan(stats);
+        if (!plan.fullCoverage || !plan.trackedQuantity) {
+          toast('Review missing purchase lots before recording this sale.');
+          return;
+        }
+        const profitText = `${plan.realizedProfit >= 0 ? '+' : ''}${formatMoney(plan.realizedProfit)}`;
+        if (confirm(`Record this completed trade sale?\n\nLedger cost basis: ${formatMoney(plan.trackedCostBasis)}\nSale profit: ${profitText}`)) {
           try {
-            const sale = recordTradeSale(stats, plan.fullCoverage ? 'manual-completed-trade' : 'manual-partial-trade');
-            toast(`Sale recorded. ${sale.fullCoverage ? 'Profit' : 'Tracked profit'} ${Number(sale.realizedProfit ?? sale.trackedProfit) >= 0 ? '+' : ''}${formatMoney(sale.realizedProfit ?? sale.trackedProfit)}.`);
+            const sale = recordTradeSale(stats);
+            toast(`Sale recorded. Profit ${sale.realizedProfit >= 0 ? '+' : ''}${formatMoney(sale.realizedProfit)}.`);
             scanPage();
           } catch (error) {
             toast(error?.message || 'Sale recording failed.');
@@ -16472,8 +16704,12 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     if (importedPriceCapture) {
       setTimeout(() => toast(`${importedPriceCapture.trader.name}: ${formatInteger(importedPriceCapture.parsedCount)} TornW3B prices saved${importedPriceCapture.changedCount ? ` · ${formatInteger(importedPriceCapture.changedCount)} changed` : ''}.`), 150);
     }
-    window.addEventListener('hashchange', () => scheduleScan(20));
-    window.addEventListener('popstate', () => scheduleScan(20));
+    const rescanRoute = () => {
+      if (document.getElementById(PRICED_TRADE_PANEL_ID)) clearPricedTradeAnnotations();
+      scheduleScan(20);
+    };
+    window.addEventListener('hashchange', rescanRoute);
+    window.addEventListener('popstate', rescanRoute);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) scheduleScan(20);
     });
@@ -16522,8 +16758,14 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       normalizeSaleRecord,
       emptyScanStats,
       tradeRouteStep,
+      startPricedTrade,
+      loadPricedTradeSession,
+      pricedTradeVerification,
+      currentTradeTrader,
+      tradeSideIdentity,
       tradeCompletionState,
       scanTrade,
+      scanPage,
       maybeAutoRecordCompletedTrade,
       savePendingTradeSaleFromStats,
       diagnostics,
