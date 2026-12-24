@@ -52,6 +52,19 @@ The pending-sale writer checks the page type before a normal scan assigns it. A 
 
 The second path kept an obsolete offer when the payment disappeared. A matching trade ID proves which trade finished. It cannot establish the final contents. Keep the existing write order. Do not enable more snapshot writes without independent evidence of the final terms, invalidation on changes and duplicate protection. A missed sale may still need reviewed recovery. No real inventory was used.
 
+## Phase 1D · Manual Priced Trade safeguards
+
+Manual arming remains in place. A recent selection previously verified two anonymous pickers with different trade IDs. A matching saved name could also override a contradictory live player ID. This change limits a manual selection to one verified trade. Automatic trader recognition and multi-trade switching remain separate design work.
+
+| Evidence | Expected behavior |
+| --- | --- |
+| Name alone, unrelated page link or a conflicting player ID | Keep ordinary valuation available. Do not attribute a saved price list to the current trader. A direct View may lack a profile link. |
+| Manually selected trader and open editor | Require the original Trader Book entry and an unambiguous numeric player ID. All visible Add links must agree on the trade and belong to one side. Verify the opposite heading against a profile in that heading or the scoped initiation notice. |
+| Item selection with hidden partner | The current picker scan, native Add URL and verified trade ID must match. An older scan, rearming, a changed or ambiguous book entry or another trade cannot supply prices. |
+| Expiration, completion, a stale or unavailable view | Stop using the matching selection. A different trade cannot inherit its prices. No badge or MAX control should remain on the wrong trade. |
+
+The existing tab session gains two optional fields, `verifiedTradeId` and `verifiedUntil`. Older sessions begin unverified. Picker verification ends at the earliest of the original 15-minute handoff limit, the selection's expiry or the observed editor deadline. The existing scanner handles the deadline. The route listeners clear old annotations before rescanning. The picker ID stays separate from the ledger trade ID. No new storage key, persistent schema migration, listener, observer, network call or gameplay action is required. Manual Trader Book editing and the companion script are outside this change.
+
 ## Automated checks
 
 The complete 213-file baseline matched Git tree `c3cf08587ed5e1ab60f2fa84b34e0efbc7ae2f9b`. Node v24.24.0 ran the following checks.
@@ -62,13 +75,16 @@ The complete 213-file baseline matched Git tree `c3cf08587ed5e1ab60f2fa84b34e0ef
 | `node --test tests/*.test.js` before the patch | 472/472 passed |
 | `node --test tests/*.test.js` on the first draft | 492/492 passed |
 | `node --test tests/*.test.js` before Phase 1C | 498/498 passed |
-| `node --test tests/imm-trade-pricing.test.js` | 42/42 passed |
-| `node --test tests/imm-trade-pricing.test.js tests/imm-api-trade-recovery.test.js` | 275/275 passed |
 | `node --test tests/*.test.js` on Phase 1C | 511/511 passed |
 | `node --test tests/*.test.js` on Phase 1D, list and snapshot control | 514/514 passed |
+| `node --test tests/imm-trade-pricing.test.js` on Phase 1D | 52/52 passed |
+| `node --test tests/imm-trade-pricing.test.js tests/imm-api-trade-recovery.test.js` on Phase 1D | 285/285 passed |
+| `node --test tests/*.test.js` on Phase 1D | 524/524 passed |
 | `git diff --cached --check` | Passed |
 
 The original 20 fixtures produced 16 failures and four passing controls on the public baseline with only the test-mode `scanPage` export added. The expanded 26 fixtures produced five failures and 21 passes on the first draft. Against the unmodified Phase 1B userscript, 12 of the 13 added checks failed. The independent missed-sale control passed. These cases exercise the userscript in an isolated Node VM with synthetic page elements and memory-only storage. They do not certify real device behavior.
+
+With only test exports added to Phase 1C, 12 of the 13 Phase 1D additions failed. The existing scan order correctly skipped the unconfirmed snapshot. The new cases exercise the index, editor, picker and rendered badge with a native checkbox stand-in, including rescans, route switches, player ID conflicts and termination. The 23 protected functions compared with Phase 1C include the sale writer, snapshot writer, FIFO planner, API recovery transaction, badge renderer and MAX controls. Their bodies are unchanged.
 
 ## Manual checks before release
 
@@ -83,7 +99,9 @@ Use the exact PR head in an isolated test profile with the production copy disab
 7. Keep a View tab open across its displayed deadline. Check the warning on return and after Scan page. Reopen the same ID from Trades if available. Check the possible-expiration wording and the empty index. A different active trade must not inherit that warning.
 8. In an isolated profile with matching lots, compare an open item offer with no money and a priced offer with positive cash. Neither can show a Record completed sale action. Only the latter can show an estimated profit. Keep testing read-only. Check actual completion and retry with fixtures or an independently available confirmed example.
 9. Check a populated Trades list, its empty state and a single View. The list should give navigation guidance with no preview, false error or sale action.
-10. Compare Ledger Integrity, lots and sale counts with the starting snapshot. Check that touch controls, the companion report and the panel position still work.
+10. In a controlled test with a consenting partner, arm a known trader. Confirm the native profile and editor ID agree. Check item selection, scroll, rescan and return. Look for one badge per item with the expected saved price. Check that a direct View with no proof withholds saved prices. Leave native quantities and checkboxes untouched.
+11. Switch to a second trade with a different price for the same item, then return. Test same-tab and separate-tab navigation, an unknown partner and a replacement trade with the original partner. Verify no price or MAX button leaks across IDs. The second trader still needs manual arming. Check that reopening the first picker cannot extend the original 15-minute limit. A wrong price at any point blocks release.
+12. Compare Ledger Integrity, lots and sale counts with the starting snapshot. Check that touch controls, the companion report and the panel position still work.
 
 ## Limits and rollback
 

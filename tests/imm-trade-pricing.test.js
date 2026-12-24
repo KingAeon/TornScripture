@@ -727,3 +727,230 @@ test('ordinary offer scans do not persist an unconfirmed snapshot or silently co
   assert.equal(editor.storage.has(pendingKey), false);
   assert.equal(JSON.stringify(editor.state.ledger), before);
 });
+
+function armedEditor() {
+  let now = Date.now();
+  const memory = new Map();
+  class Checkbox extends Element {}
+  class Document { createTreeWalker() { return { nextNode: () => false }; } }
+  const sessionStorage = {
+    getItem: key => memory.get(key) ?? null,
+    setItem: (key, value) => memory.set(key, value),
+    removeItem: key => memory.delete(key),
+  };
+  const f = tradePanel({ catalog: [apple], clock: {
+    sessionStorage, Document, HTMLInputElement: Checkbox, NodeFilter: { SHOW_TEXT: 4 },
+    Date: class extends Date { static now() { return now; } },
+    MutationObserver: class { observe() {} disconnect() {} },
+  } });
+  Object.setPrototypeOf(f.document, Document.prototype);
+  const { imm, state, ui, left, right, location, document } = f;
+  state.traders = ['Alpha', 'Bravo'].map((name, i) => ({
+    id: 'book-' + i, name, normalizedName: imm.normalizeName(name), userId: 101 + i,
+    tradeUrl: 'https://www.torn.com/trade.php#step=start&userID=' + (101 + i),
+    pricePageItems: [{ itemId: apple.id, itemName: apple.name, unitPrice: 90 + i }],
+  }));
+  const partner = new Element('Alpha');
+  const notice = new Element('Trade has been initiated with Alpha. They have received an event. Please add items, money or properties to your trade.');
+  const profile = nativeLink('profiles.php?XID=101', 'Alpha');
+  notice.querySelectorAll = selector => selector.includes('profiles.php') ? [profile] : [];
+  ui.notices = [notice];
+  left.appendChild(ui.controls[0]);
+  right.querySelector = selector => selector === '.title-black' ? partner : null;
+  location.hash = '#/step=initiateTrade&inserter=444';
+  const picker = (id, stats = {}) => {
+    location.hash = '#step=add' + (id ? '&ID=' + id : '');
+    document.body.innerText = 'Which items would you like to add to trade? Add to Trade';
+    return imm.pricedTradeVerification({ tradeStage: 'item-picker', tradePickerId: id, ...stats });
+  };
+  function arm(i = 0) { assert.equal(imm.startPricedTrade(state.traders[i]), true); }
+  return { ...f, arm, picker, notice, partner, profile, Checkbox, advance: ms => { now += ms; } };
+}
+
+test('a matching name never overrides a conflicting player ID, including in Exit Audit', () => {
+  const { arm, imm, location } = armedEditor();
+  arm();
+  location.hash = '#step=view&ID=2001';
+  const conflict = { tradeId: '2001', tradeCounterpartyId: 102, tradeCounterparty: 'Alpha' };
+  assert.equal(imm.pricedTradeVerification({ ...conflict, tradeCounterpartyId: 101 }).status, 'verified');
+  assert.equal(imm.pricedTradeVerification(conflict).status, 'mismatch');
+  assert.equal(imm.currentTradeTrader(conflict), null);
+  assert.equal(imm.currentTradeTrader({ ...conflict, tradeCounterparty: 'Bravo' }).userId, 102);
+  assert.equal(imm.currentTradeTrader({ tradeCounterparty: 'Alpha' }), null);
+});
+
+test('a saved name and an unrelated profile elsewhere on the page cannot prove the live ID', () => {
+  const { arm, document, imm, right, profile, location } = armedEditor();
+  arm();
+  const query = document.querySelectorAll;
+  document.querySelectorAll = selector => selector.includes('profiles.php') ? [profile] : query(selector);
+  const observed = imm.tradeSideIdentity({ heading: 'Alpha', element: right });
+  assert.equal(observed.userId, null);
+  location.hash = '#step=view&ID=2001';
+  assert.equal(imm.pricedTradeVerification({ tradeId: '2001', tradeCounterparty: 'Alpha' }).status, 'waiting');
+});
+
+test('fresh manual arming by itself cannot verify any anonymous picker', () => {
+  const { arm, picker } = armedEditor();
+  arm();
+  for (const id of ['2001', '2002', '', '2001&ID=2002']) assert.notEqual(picker(id).status, 'verified');
+});
+
+test('a verified empty initiation carries only to the same picker, without giving the ledger an ID', () => {
+  const { arm, scan, picker, storage, state, imm, advance } = armedEditor();
+  const before = JSON.stringify(state.ledger);
+  arm();
+  const { stats } = scan();
+  assert.equal(stats.tradeStage, 'open-empty');
+  assert.equal(stats.tradeId, null);
+  assert.equal(stats.tradeCounterpartyId, null);
+  assert.equal(imm.loadPricedTradeSession().verifiedTradeId, '2001');
+  assert.equal(picker('2001').status, 'verified');
+  assert.notEqual(picker('2002').status, 'verified');
+  assert.notEqual(picker('2002', { tradeId: '2001', tradeCounterpartyId: 101, tradeCounterparty: 'Alpha' }).status, 'verified');
+  assert.notEqual(picker('2001', { tradeCounterpartyId: 102, tradeCounterparty: 'Alpha' }).status, 'verified');
+  assert.notEqual(picker('').status, 'verified');
+  assert.notEqual(picker('2001&ID=2002').status, 'verified');
+  advance(16 * 60000);
+  assert.notEqual(picker('2001').status, 'verified');
+  assert.equal(storage.has(pendingKey), false);
+  assert.equal(JSON.stringify(state.ledger), before);
+});
+
+test('contradictory or unscoped initiation evidence never binds the selected trader', () => {
+  for (const change of [
+    f => { f.ui.notices = []; },
+    f => { f.notice.innerText = 'Alpha says hello'; },
+    f => { f.notice.innerText = 'Trade has been initiated with Bravo.'; },
+    f => { f.notice.querySelectorAll = () => [nativeLink('profiles.php?XID=101&XID=102', 'Alpha')]; },
+    f => { f.notice.querySelectorAll = () => [nativeLink('profiles.php?XID=102', 'Alpha')]; },
+    f => { f.notice.querySelectorAll = () => [nativeLink('https://example.org/profiles.php?XID=101', 'Alpha')]; },
+    f => { f.partner.innerText = 'Bravo'; },
+    f => { f.ui.controls.push(nativeLink('trade.php#step=add&ID=2002')); },
+    f => { f.location.hash = '#step=view&ID=999'; },
+  ]) {
+    const f = armedEditor();
+    f.arm();
+    change(f);
+    f.scan();
+    assert.notEqual(f.picker('2001').status, 'verified');
+  }
+});
+
+test('rearming, deleting the saved trader or reassigning its ID cannot reuse a prior picker', () => {
+  for (const change of [
+    f => { f.arm(1); },
+    f => { f.state.traders = [{ ...f.state.traders[0], id: 'different' }]; },
+    f => { f.state.traders[0].userId = 102; },
+    f => { f.state.traders.push({ ...f.state.traders[0], id: 'duplicate' }); },
+  ]) {
+    const f = armedEditor();
+    f.arm();
+    f.scan();
+    assert.equal(f.picker('2001').status, 'verified');
+    change(f);
+    assert.notEqual(f.picker('2001').status, 'verified');
+  }
+});
+
+test('picker scans render prices only for the bound trade, even across immediate changes of ID', () => {
+  const f = armedEditor();
+  f.arm();
+  f.scan();
+  f.document.querySelectorAll = () => [];
+  const panel = () => f.document.getElementById('tsimm-priced-trade-panel');
+  f.picker('2001');
+  const { stats, text } = f.scan();
+  assert.equal(stats.tradeStage, 'item-picker');
+  assert.equal(stats.tradeId, null);
+  assert.equal(stats.tradeExitAudit, null);
+  assert.doesNotMatch(text, /Trade sides|Record completed sale|Trade manifest/);
+  assert.equal(panel().className, 'verified');
+  assert.match(panel().innerHTML, /verified trade ID/);
+  assert.equal(f.state.scanDueAt, f.imm.loadPricedTradeSession().verifiedUntil);
+  f.picker('2002');
+  assert.notEqual(f.imm.pricedTradeVerification(stats).status, 'verified');
+  const switched = f.scan().stats;
+  assert.equal(panel().className, 'mismatch');
+  assert.doesNotMatch(panel().innerHTML, /verified trade ID|wrong counterparty/);
+  f.picker('2001');
+  assert.notEqual(f.imm.pricedTradeVerification(switched).status, 'verified');
+  f.advance(15 * 60000);
+  f.scan();
+  assert.equal(panel().className, 'waiting');
+  assert.equal(f.storage.has(pendingKey), false);
+});
+
+test('a scoped View profile can verify the editor, but a new conflict or terminal notice ends picker access', () => {
+  for (const outcome of ['conflict', 'Trade has expired.', 'Trade was accepted and is now complete!']) {
+    const f = armedEditor();
+    f.location.hash = '#step=view&ID=2001';
+    f.partner.querySelectorAll = selector => selector.includes('profiles.php') ? [f.profile] : [];
+    f.ui.notices = [];
+    f.arm();
+    f.scan();
+    assert.equal(f.picker('2001').status, 'verified');
+    f.location.hash = '#step=view&ID=2001';
+    if (outcome === 'conflict') f.profile.href = 'https://www.torn.com/profiles.php?XID=102';
+    else {
+      f.ui.controls = [];
+      f.ui.notices = [new Element(outcome)];
+    }
+    f.scan();
+    assert.notEqual(f.picker('2001').status, 'verified');
+    assert.equal(f.state.ledger.lots[0].remainingQuantity, 10);
+  }
+});
+
+test('the editor deadline limits the picker even if the trade page is replaced', () => {
+  const f = armedEditor();
+  f.ui.notices.push(new Element('This trade expires in 1 minute.'));
+  f.arm();
+  f.scan();
+  assert.equal(f.picker('2001').status, 'verified');
+  f.state.tradeDeadline = null;
+  f.advance(60000);
+  assert.notEqual(f.picker('2001').status, 'verified');
+});
+
+test('the item badge and MAX disappear on switching trades without changing the native checkbox', () => {
+  const f = armedEditor();
+  f.arm();
+  f.scan();
+  const row = new Element('Apple');
+  row.isConnected = true;
+  const input = new f.Checkbox();
+  Object.assign(input, { type: 'checkbox', checked: false, isConnected: true, matches: () => false });
+  input.insertAdjacentElement = (_, button) => row.appendChild(button);
+  row.appendChild(input);
+  const generated = () => row.children.filter(node => node.dataset.tsimmGenerated);
+  const single = 'input[type="checkbox"],input[type="radio"]';
+  row.querySelectorAll = selector => selector === single || selector.startsWith('button,a,') ? [input] : [];
+  f.document.querySelectorAll = selector => {
+    if (selector === single) return [input];
+    if (selector === '.tsimm-priced-trade-row' && row.dataset.tsimmPricedTradeToken) return [row];
+    if (selector.startsWith('.tsimm-priced-trade-badge,')) return generated();
+    return [];
+  };
+  f.document.createElement = () => {
+    const node = new Element();
+    node.setAttribute = () => {};
+    node.remove = () => { row.children = row.children.filter(child => child !== node); };
+    return node;
+  };
+  f.picker('2001');
+  for (let i = 0; i < 2; i++) {
+    f.scan();
+    const [badge, max] = generated();
+    assert.equal(generated().length, 2);
+    assert.match(badge.innerHTML, /\$90/);
+    assert.match(badge.innerHTML, /Alpha/);
+    assert.equal(max.textContent, 'MAX');
+    assert.equal(input.checked, false);
+  }
+  f.picker('2002');
+  f.scan();
+  assert.equal(generated().length, 0);
+  assert.equal(input.checked, false);
+  assert.equal(f.state.ledger.lots[0].remainingQuantity, 10);
+});

@@ -5671,6 +5671,7 @@
       tradeEffectivePercent: null,
       tradeStatus: 'not-scanned',
       tradeStage: null,
+      tradePickerId: null,
       tradeId: null,
       tradeCounterparty: null,
       tradeCounterpartyId: null,
@@ -7306,33 +7307,31 @@
   }
 
 
+  function tradeProfileId(link) {
+    const href = normalizeHttpUrl(link.href);
+    if (!isTornPageUrl(href)) return null;
+    const url = new URL(href);
+    const ids = url.searchParams.getAll('XID');
+    if (url.pathname !== '/profiles.php' || ids.length !== 1 || !/^[1-9]\d*$/.test(ids[0])) return null;
+    const id = Number(ids[0]);
+    return Number.isSafeInteger(id) ? id : null;
+  }
+
+  function tradeParticipantKey(value) {
+    return normalizeWhitespace(value).toLowerCase();
+  }
+
   function tradeSideIdentity(side) {
+    // A name copied from the book, chat or another trade is not proof of a player ID.
     const name = cleanTradeParticipantName(side?.heading);
-    const nameKey = normalizeName(name);
-    const roots = [side?.element, document].filter(Boolean);
-    let userId = null;
-    let profileUrl = '';
-    let bannerUrl = '';
-    for (const root of roots) {
-      const anchors = [...root.querySelectorAll?.('a[href*="profiles.php" i],a[href*="trade.php" i]') || []];
-      for (const anchor of anchors) {
-        const anchorText = normalizeName(anchor.innerText || anchor.textContent || '');
-        if (nameKey && anchorText && !anchorText.includes(nameKey)) continue;
-        const candidateId = userIdFromUrl(anchor.href);
-        if (!candidateId) continue;
-        userId = candidateId;
-        if (/profiles\.php/i.test(anchor.href)) profileUrl = normalizeHttpUrl(anchor.href);
-        break;
-      }
-      if (userId) break;
-    }
-    const saved = state.traders.find((trader) =>
-      (userId && trader.userId === userId) || trader.normalizedName === nameKey
-    );
-    if (!userId) userId = saved?.userId || null;
-    if (!profileUrl) profileUrl = saved?.profileUrl || (userId ? `https://www.torn.com/profiles.php?XID=${userId}` : '');
-    bannerUrl = saved?.bannerUrl || '';
-    return { name, userId, profileUrl, bannerUrl };
+    const heading = side?.element?.querySelector('.title-black')
+      || side?.element?.querySelector('[role="heading"], h2, h3, h4, h5');
+    const profiles = [...heading?.querySelectorAll('a[href*="profiles.php" i]') || []].filter(visibleElement);
+    const link = profiles.length === 1 && name
+      && tradeParticipantKey(profiles[0].innerText) === tradeParticipantKey(name) ? profiles[0] : null;
+    const userId = link ? tradeProfileId(link) : null;
+    const saved = currentTradeTrader({ tradeCounterparty: name, tradeCounterpartyId: userId });
+    return { name, userId, profileUrl: userId ? link.href : '', bannerUrl: saved?.bannerUrl || '' };
   }
 
   const TRADE_EXIT_FAVORITES_STORAGE_KEY = 'tornscripture-imm-favorite-traders-v1';
@@ -7505,7 +7504,9 @@
         traderId: normalizeWhitespace(raw.traderId),
         traderName: normalizeWhitespace(raw.traderName),
         userId: Number(raw.userId) > 0 ? Number(raw.userId) : null,
-        armedAt: Number(raw.armedAt) || Date.now(),
+        armedAt: Number(raw.armedAt) || 0,
+        verifiedTradeId: normalizeWhitespace(raw.verifiedTradeId),
+        verifiedUntil: Number(raw.verifiedUntil) || 0,
         expiresAt: Number(raw.expiresAt),
         tradeUrl: normalizeHttpUrl(raw.tradeUrl),
       };
@@ -7545,13 +7546,47 @@
   }
 
   function pricedTradeArmedTrader(session = loadPricedTradeSession()) {
-    if (!session) return null;
-    const wantedName = normalizeName(session.traderName);
-    return state.traders.find((trader) =>
-      (session.traderId && trader.id === session.traderId)
-      || (session.userId && Number(trader.userId) === Number(session.userId))
-      || (wantedName && trader.normalizedName === wantedName)
-    ) || null;
+    if (!session?.traderId || !session.userId) return null;
+    const matches = state.traders.filter(trader => trader.id === session.traderId);
+    if (matches.length !== 1) return null;
+    const trader = currentTradeTrader({ tradeCounterparty: session.traderName, tradeCounterpartyId: session.userId });
+    return trader === matches[0] ? trader : null;
+  }
+
+  // The existing manual selection may carry one verified trade into its picker.
+  // Never infer an ID from the URL's inserter, a saved name or a recent click.
+  function verifyArmedTradeEditor(id, columns, signals, step) {
+    const session = loadPricedTradeSession();
+    if (!session?.userId || !isTornPageUrl(location.href) || location.pathname !== '/trade.php'
+      || (session.verifiedTradeId && session.verifiedTradeId !== id)) return;
+    const trader = pricedTradeArmedTrader(session);
+    if (!trader) return;
+    const owner = columns.find(column => signals.controls.every(link => column.contains(link)));
+    if (!owner) return;
+    const partner = columns.find(column => column !== owner);
+    const heading = partner.querySelector('.title-black');
+    if (!heading || !visibleElement(heading)) return;
+    const name = tradeParticipantKey(cleanTradeParticipantName(heading.innerText));
+    const links = [...heading.querySelectorAll('a[href*="profiles.php" i]')];
+    let conflictingNotice = false;
+    if (step === 'initiatetrade') {
+      for (const node of signals.noticeNodes) {
+        const message = tradeParticipantKey(node.innerText);
+        if (!message.startsWith('trade has been initiated with ')) continue;
+        if (!message.startsWith('trade has been initiated with ' + name + '.')) conflictingNotice = true;
+        links.push(...node.querySelectorAll('a[href*="profiles.php" i]'));
+      }
+    }
+    const profiles = [...new Set(links)].filter(visibleElement);
+    if (!name || conflictingNotice || name !== tradeParticipantKey(trader.name)
+      || profiles.some(link => tradeProfileId(link) !== session.userId || tradeParticipantKey(link.innerText) !== name)) {
+      if (session.verifiedTradeId === id) savePricedTradeSession(null);
+      return;
+    }
+    if (!profiles.length && session.verifiedTradeId !== id) return;
+    const until = Math.min(session.expiresAt, session.armedAt + 15 * 60000, state.tradeDeadline?.at ?? Infinity);
+    if (until <= Date.now() || (session.verifiedTradeId === id && session.verifiedUntil <= until)) return;
+    savePricedTradeSession({ ...session, verifiedTradeId: id, verifiedUntil: until });
   }
 
   function startPricedTrade(trader) {
@@ -7809,42 +7844,37 @@
 
   function pricedTradeVerification(stats) {
     const session = loadPricedTradeSession();
-    if (!session) return { status: 'inactive', session: null, trader: null, currentTrader: null, verificationSource: '' };
     const trader = pricedTradeArmedTrader(session);
-    if (!trader) return { status: 'missing-trader', session, trader: null, currentTrader: null, verificationSource: '' };
     const currentTrader = currentTradeTrader(stats);
-    const counterpartyId = Number(stats?.tradeCounterpartyId) > 0 ? Number(stats.tradeCounterpartyId) : null;
-    const counterpartyName = normalizeName(stats?.tradeCounterparty);
-    const idMatches = Boolean(
-      counterpartyId
-      && Number(trader.userId) > 0
-      && Number(trader.userId) === counterpartyId
-    );
-    const nameMatches = Boolean(counterpartyName && trader.normalizedName === counterpartyName);
-    const currentMatches = Boolean(currentTrader && currentTrader.id === trader.id);
-    if (!counterpartyId && !counterpartyName && !currentTrader) {
-      const picker = pricedTradePickerEvidence();
-      const recentHandoff = Date.now() - Number(session.armedAt || 0) <= 15 * 60 * 1000;
-      const tornHost = /(^|\.)torn\.com$/i.test(location.hostname);
-      if (picker.active && recentHandoff && tornHost) {
-        return {
-          status: 'verified',
-          session,
-          trader,
-          currentTrader: null,
-          verificationSource: 'armed-picker',
-        };
-      }
-      return { status: 'waiting', session, trader, currentTrader: null, verificationSource: '' };
+    const result = (status, verificationSource = '') => ({ status, session, trader, currentTrader, verificationSource });
+    if (!session) return result('inactive');
+    if (!trader) return result('missing-trader');
+
+    const step = tradeRouteStep();
+    const id = tradeIdFromLocation();
+    const name = tradeParticipantKey(stats?.tradeCounterparty);
+    const player = Number(stats?.tradeCounterpartyId);
+    if ((player && player !== session.userId) || (name && name !== tradeParticipantKey(trader.name))
+      || (id && stats?.tradeId && id !== String(stats.tradeId))
+      || (id && session.verifiedTradeId && id !== session.verifiedTradeId)) {
+      return result('mismatch', 'live-mismatch');
     }
-    const verified = idMatches || nameMatches || currentMatches;
-    return {
-      status: verified ? 'verified' : 'mismatch',
-      session,
-      trader,
-      currentTrader,
-      verificationSource: verified ? 'live-counterparty' : 'live-mismatch',
-    };
+    if (!id || !session.userId || stats?.tradeCompleted || !isTornPageUrl(location.href) || location.pathname !== '/trade.php'
+      || ['stale', 'expired', 'unavailable', 'history', 'completed', 'trade-list', 'no-trades'].includes(stats?.tradeStage)
+      || (state.tradeDeadline?.id === id && state.tradeDeadline.at <= Date.now())) return result('waiting');
+
+    if (step === 'add' && stats?.tradeStage === 'item-picker' && stats.tradePickerId === id) {
+      const now = Date.now();
+      if (id === session.verifiedTradeId && nativeTradeUrlId(location.href, 'add') === id
+        && session.armedAt <= now && now < session.verifiedUntil
+        && now - session.armedAt < 15 * 60000 && pricedTradePickerEvidence().active) {
+        return result('verified', 'armed-picker');
+      }
+    } else if (step === 'view' && stats?.tradeId === id && currentTrader === trader
+      && nativeTradeUrlId(location.href, 'view') === id) {
+      return result('verified', 'live-counterparty');
+    }
+    return result('waiting');
   }
 
   function pricedTradePanelExpanded() {
@@ -8455,21 +8485,21 @@
           ? '⚠ PRICED TRADE MISMATCH'
           : '⚠ PRICED TRADE TRADER MISSING';
     const compactDetail = verification.status === 'verified'
-      ? `${formatInteger(count)} captured · ${freshness.ageLabel} · ${verification.verificationSource === 'armed-picker' ? 'armed handoff' : 'live verified'}`
+      ? `${formatInteger(count)} captured · ${freshness.ageLabel} · ${verification.verificationSource === 'armed-picker' ? 'verified trade ID' : 'live verified'}`
       : verification.status === 'waiting'
-        ? `${formatInteger(count)} captured · waiting for Torn participant data`
+        ? `${formatInteger(count)} captured · waiting for a verified trade`
         : verification.status === 'mismatch'
-          ? `Armed for ${trader?.name || verification.session?.traderName} · wrong counterparty`
-          : 'Trader Book entry missing · no prices applied';
+          ? `Armed for ${trader?.name || verification.session?.traderName} · trade or player ID mismatch`
+          : 'Check Trader Book identity · no prices applied';
     const detail = verification.status === 'verified'
       ? verification.verificationSource === 'armed-picker'
-        ? `${formatInteger(priced)}/${formatInteger(decorated)} visible addable items priced · armed picker handoff · ${formatInteger(count)} captured prices · ${freshness.ageLabel}`
+        ? `${formatInteger(priced)}/${formatInteger(decorated)} visible addable items priced · verified trade ID · ${formatInteger(count)} captured prices · ${freshness.ageLabel}`
         : `${formatInteger(priced)}/${formatInteger(decorated)} visible addable items priced · live counterparty verified · ${formatInteger(count)} captured prices · ${freshness.ageLabel}`
       : verification.status === 'waiting'
-        ? `${formatInteger(count)} captured prices ready · waiting for Torn to identify the other participant`
+        ? `${formatInteger(count)} captured prices ready · open the matching trade to verify the participant`
         : verification.status === 'mismatch'
-          ? `Armed for ${trader?.name || verification.session?.traderName}; this trade is with ${verification.currentTrader?.name || 'someone else'}. No prices were applied.`
-          : 'The armed trader is no longer present in Trader Book. No prices were applied.';
+          ? 'This trade or participant does not match the verified selection. No prices were applied.'
+          : 'The selected Trader Book entry or player ID is missing, changed or ambiguous. No prices were applied.';
     panel.innerHTML = `<button type="button" class="tsimm-priced-trade-summary" data-tsimm-action="priced-trade-toggle" aria-expanded="${expanded ? 'true' : 'false'}"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(compactDetail)}</span><small>${escapeHtml(detail)}</small></button><button type="button" class="tsimm-priced-trade-clear" data-tsimm-action="priced-trade-clear">CLEAR</button>`;
   }
 
@@ -8854,6 +8884,9 @@
   function applyPricedTradeInventoryBadges(stats) {
     syncPricedTradePickerObserver();
     const verification = pricedTradeVerification(stats);
+    if (verification.verificationSource === 'armed-picker') {
+      scheduleFastScan(verification.session.verifiedUntil - Date.now());
+    }
     if (verification.status === 'inactive') {
       clearPricedTradeAnnotations();
       return;
@@ -8887,12 +8920,11 @@
 
 
   function currentTradeTrader(stats) {
-    const counterpartyId = Number(stats?.tradeCounterpartyId) > 0 ? Number(stats.tradeCounterpartyId) : null;
-    const counterpartyName = normalizeName(stats?.tradeCounterparty);
-    return state.traders.find((trader) =>
-      (counterpartyId && Number(trader.userId) === counterpartyId)
-      || (counterpartyName && trader.normalizedName === counterpartyName)
-    ) || null;
+    const id = Number(stats?.tradeCounterpartyId);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const matches = state.traders.filter(trader => Number(trader.userId) === id);
+    const name = tradeParticipantKey(stats?.tradeCounterparty);
+    return matches.length === 1 && (!name || tradeParticipantKey(matches[0].name) === name) ? matches[0] : null;
   }
 
   function tradeExitVerdictLabel(status) {
@@ -9365,6 +9397,7 @@
       || !['left', 'right'].every(key => columns.some(column => column.className.split(/\s+/).includes(key)))) return null;
     const offers = columns.map(column => tradeOfferPresent(column, sides));
     if (offers.includes(null) || !sides.length) return null;
+    verifyArmedTradeEditor(id, columns, signals, step);
     return ['open-empty', 'one-sided', 'two-sided'][offers.filter(Boolean).length];
   }
 
@@ -9376,8 +9409,22 @@
     stats.tradeCompleted = completion.completed;
     stats.tradeCompletionSource = completion.source || null;
     stats.tradeStage = tradeDisplayStage(sides, completion, signals);
+    if (['expired', 'unavailable', 'stale', 'completed'].includes(stats.tradeStage)) {
+      const boundId = loadPricedTradeSession()?.verifiedTradeId;
+      if (boundId && boundId === tradeIdFromLocation()) savePricedTradeSession(null);
+    }
     if (signals.noticeStage || stats.tradeStage === 'stale') {
       stats.tradeStatus = stats.tradeStage;
+      return;
+    }
+    // The item picker has no trade sides. Never pass another screen's scan
+    // (including a verified counterparty or cash offer) into its badge renderer.
+    if (completion.routeStep === 'add' && !completion.completed && !signals.frame && signals.idle
+      && loadPricedTradeSession() && pricedTradePickerEvidence().active) {
+      stats.tradeStage = 'item-picker';
+      stats.tradePickerId = nativeTradeUrlId(location.href, 'add') || null;
+      stats.tradeStatus = 'pending';
+      applyPricedTradeInventoryBadges(stats);
       return;
     }
     if (sides.length < 2) {
@@ -9393,11 +9440,6 @@
       stats.notes.push(completion.completed
         ? 'Completed trade detected, but no preserved live-sale snapshot matched this trade.'
         : 'Trade sides were not recognized. Copy diagnostics from the live trade page.');
-      const previous = state.lastScan;
-      const currentTradeId = tradeIdFromLocation() || null;
-      const sameTrade = previous?.pageType === 'trade'
-        && (!currentTradeId || !previous.tradeId || String(previous.tradeId) === String(currentTradeId));
-      if (sameTrade && loadPricedTradeSession()) applyPricedTradeInventoryBadges(previous);
       return;
     }
 
@@ -9419,11 +9461,6 @@
     if (!mySide || !otherSide) {
       stats.tradeStatus = 'incomplete';
       stats.notes.push('Could not determine both sides of the trade.');
-      const previous = state.lastScan;
-      const currentTradeId = tradeIdFromLocation() || null;
-      const sameTrade = previous?.pageType === 'trade'
-        && (!currentTradeId || !previous.tradeId || String(previous.tradeId) === String(currentTradeId));
-      if (sameTrade && loadPricedTradeSession()) applyPricedTradeInventoryBadges(previous);
       return;
     }
 
@@ -15841,7 +15878,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
   }
 
   function tradeStageOnly(stats) {
-    return ['expired', 'unavailable', 'no-trades', 'trade-list', 'stale', 'open-empty'].includes(stats.tradeStage)
+    return ['expired', 'unavailable', 'no-trades', 'trade-list', 'item-picker', 'stale', 'open-empty'].includes(stats.tradeStage)
       || (stats.tradeStage === 'one-sided' && stats.tradeSideCandidates < 2);
   }
 
@@ -15857,6 +15894,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       unavailable: 'Trade unavailable. It may have expired.',
       'no-trades': 'No active trades.',
       'trade-list': 'Open a trade to inspect its offers.',
+      'item-picker': 'Selecting items. Return to the trade to compare offers.',
       stale: 'Trade status may be out of date. Check Trades.',
     }[stats.tradeStage];
     const stageNotice = stageLabel ? `<div class="tsimm-note">${escapeHtml(stageLabel)}</div>` : '';
@@ -16666,8 +16704,12 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     if (importedPriceCapture) {
       setTimeout(() => toast(`${importedPriceCapture.trader.name}: ${formatInteger(importedPriceCapture.parsedCount)} TornW3B prices saved${importedPriceCapture.changedCount ? ` · ${formatInteger(importedPriceCapture.changedCount)} changed` : ''}.`), 150);
     }
-    window.addEventListener('hashchange', () => scheduleScan(20));
-    window.addEventListener('popstate', () => scheduleScan(20));
+    const rescanRoute = () => {
+      if (document.getElementById(PRICED_TRADE_PANEL_ID)) clearPricedTradeAnnotations();
+      scheduleScan(20);
+    };
+    window.addEventListener('hashchange', rescanRoute);
+    window.addEventListener('popstate', rescanRoute);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) scheduleScan(20);
     });
@@ -16716,6 +16758,11 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       normalizeSaleRecord,
       emptyScanStats,
       tradeRouteStep,
+      startPricedTrade,
+      loadPricedTradeSession,
+      pricedTradeVerification,
+      currentTradeTrader,
+      tradeSideIdentity,
       tradeCompletionState,
       scanTrade,
       scanPage,
