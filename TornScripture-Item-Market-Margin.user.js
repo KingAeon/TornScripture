@@ -740,6 +740,7 @@
     tradeExitRemoveBusy: false,
     recentPurchaseFingerprints: loadJson(APP.recentPurchaseFingerprintsStorageKey, []),
     lastScan: emptyScanStats(),
+    tradeDeadline: null,
     syncing: false,
     inventorySyncing: false,
     keyChecking: false,
@@ -6302,17 +6303,12 @@
     }
   }
 
-  function tradeIdFromLocation() {
-    const href = String(location.href || '');
-    const direct = href.match(/[?&#]ID=(\d+)/i);
-    if (direct) return direct[1];
-    try {
-      const url = new URL(href);
-      const hashParams = new URLSearchParams(String(url.hash || '').replace(/^#/, ''));
-      return hashParams.get('ID') || hashParams.get('id') || '';
-    } catch {
-      return '';
-    }
+  function tradeIdFromLocation(fallback = '') {
+    // A query and hash can coexist during navigation. Never pick the first
+    // ID when the page refers to two different trades.
+    const ids = [...String(location.href || '').matchAll(/[?&#]\/?ID=([^?&#]*)/gi)].map(match => match[1]);
+    if (!ids.length) return fallback;
+    return /^[1-9]\d*$/.test(ids[0]) && ids.every(id => id === ids[0]) ? ids[0] : '';
   }
 
   function tradeRouteStep() {
@@ -6328,18 +6324,40 @@
     return normalizeWhitespace(params.get('step')).toLowerCase();
   }
 
-  function tradeCompletionState() {
-    const text = normalizeWhitespace(document.body?.innerText || '');
-    const patterns = [
-      /\btrade was accepted and is now complete\b/i,
-      /\bthe trade (?:has been|was) successfully completed\b/i,
-      /\bthe trade (?:has been|was) completed\b/i,
-      /\btrade completed successfully\b/i,
-    ];
-    const match = patterns.find((pattern) => pattern.test(text));
-    return match
-      ? { completed: true, source: 'completed trade message', routeStep: tradeRouteStep() }
-      : { completed: false, source: '', routeStep: tradeRouteStep() };
+  function tradePageSignals() {
+    const frames = [...document.querySelectorAll('.trade-cont')].filter(visibleElement);
+    const frame = frames.length === 1 ? frames[0] : null;
+    const controls = frame ? [...frame.querySelectorAll('a[href*="step=add"]')].filter(visibleElement) : [];
+    const area = frame?.parentElement || document.querySelector('.content-wrapper');
+    const notices = area
+      ? [...area.querySelectorAll('[role="alert"], .info-msg, .success-msg')]
+        .filter(visibleElement).map(node => normalizeWhitespace(node.innerText))
+      : [];
+    // A bare confirmation page may have just one message. Never match a
+    // substring of the entire page, which can contain chat and old events.
+    if (!notices.length && !frames.length) notices.push(normalizeWhitespace((area || document.body)?.innerText || ''));
+    const idle = !controls.length && frames.length <= 1;
+    let closed = null;
+    if (idle && notices.some(text => /^(?:(?:this|the|your) )?trade (?:has )?expired[.!]?$/i.test(text))) {
+      closed = 'expired';
+    } else if (idle && notices.some(text => /^no trade was found\. it may have expired(?:, in which case the goods will be returned to you within 15 minutes)?\.?$/i.test(text))) {
+      closed = 'unavailable';
+    } else if (!frames.length && !tradeIdFromLocation() && notices.some(text => /^you have no current trades\.?$/i.test(text))) {
+      closed = 'no-trades';
+    }
+    return { frame, controls, notices, idle, closed };
+  }
+
+  function tradeCompletionState(signals = tradePageSignals()) {
+    const completed = signals.idle && !signals.closed && signals.notices.some(text =>
+      /^(?:trade was accepted and is now complete|the trade (?:has been|was) (?:successfully )?completed|trade completed successfully)[.!]?$/i.test(text));
+    return { completed, source: completed ? 'completed trade message' : '', routeStep: tradeRouteStep() };
+  }
+
+  function confirmedLiveTradeSale(stats) {
+    return stats?.tradeCompleted && stats.tradeStage === 'completed'
+      && Boolean(stats.tradeId) && stats.tradeId === tradeIdFromLocation()
+      && tradeCompletionState().completed;
   }
 
 
@@ -6444,7 +6462,8 @@
   function savePendingTradeSaleFromStats(stats) {
     if (!stats || stats.pageType !== 'trade' || stats.tradeCompleted) return null;
     if (!Array.isArray(stats.tradeItems) || !stats.tradeItems.length) return null;
-    if (stats.tradeUnmatchedItems || optionalFiniteNumber(stats.tradeNetCash) === null) return null;
+    if (stats.tradeUnmatchedItems || !Number.isFinite(stats.tradeNetCash) || stats.tradeNetCash <= 0
+      || stats.tradeStage === 'history') return null;
     const existing = loadPendingTradeSale();
     const reuseExisting = existing
       && !existing.recordedSaleId
@@ -6478,7 +6497,7 @@
     const pending = loadPendingTradeSale();
     if (!pending) return false;
     const currentTradeId = normalizeWhitespace(tradeIdFromLocation());
-    if (pending.tradeId && currentTradeId && pending.tradeId !== currentTradeId) return false;
+    if (!currentTradeId || pending.tradeId !== currentTradeId) return false;
     stats.tradeId = currentTradeId || pending.tradeId || null;
     stats.tradeCaptureId = pending.captureId;
     stats.tradeCounterparty = pending.tradeCounterparty || null;
@@ -6643,7 +6662,7 @@
     // A subset of the manifest cannot claim the entire payment. A missing
     // payment must not become zero proceeds via Number(null) in the planner.
     if (stats.tradeUnmatchedItems || !stats.tradeItems.length
-      || !Number.isFinite(stats.tradeNetCash)) return null;
+      || !Number.isFinite(stats.tradeNetCash) || stats.tradeNetCash <= 0) return null;
 
     const plan = ledgerSalePlan(stats);
     stats.tradeLedgerCostBasis = plan.trackedCostBasis;
@@ -6750,16 +6769,26 @@
     if (stats.tradeUnmatchedItems) {
       throw new Error('Unmatched trade items must be resolved before the ledger can consume lots.');
     }
-    if (optionalFiniteNumber(stats.tradeNetCash) === null) {
-      throw new Error('Trader cash was not detected.');
+    // Recovery has its own confirmed source and identifier. A method name
+    // alone cannot turn an open editor into a recovered sale.
+    const recovered = (captureMethod === 'manual-missed-sale-recovery' && /^recovery-\d+$/.test(stats.tradeId))
+      || (stats.apiTradeId > 0 && stats.tradeId === 'api-trade-' + stats.apiTradeId && stats.apiCompletedAt);
+    if (!recovered && !confirmedLiveTradeSale(stats)) {
+      throw new Error('Check Trades. Completion could not be verified for this trade.');
     }
-    tradeCaptureIdForStats(stats, true);
+    if (!Number.isFinite(stats.tradeNetCash) || stats.tradeNetCash <= 0) {
+      throw new Error('Positive net sale proceeds were not detected.');
+    }
 
     const plan = ledgerSalePlan(stats);
     if (!plan.trackedQuantity) {
       throw new Error('None of the sold quantities matched open ledger lots.');
     }
+    if (!recovered && !plan.fullCoverage) {
+      throw new Error('Review the missing purchase lots before recording this sale.');
+    }
 
+    tradeCaptureIdForStats(stats, true);
     applyPlanAllocations(plan);
     const sale = buildSaleFromPlan(stats, plan, captureMethod);
     state.ledger.sales.unshift(sale);
@@ -6772,15 +6801,12 @@
   }
 
   function maybeAutoRecordCompletedTrade(stats) {
-    const completion = tradeCompletionState();
-    stats.tradeCompleted = completion.completed;
-    stats.tradeCompletionSource = completion.source;
-    if (!completion.completed || recordedSaleForStats(stats)) return null;
-    if (stats.tradeUnmatchedItems || optionalFiniteNumber(stats.tradeNetCash) === null) return null;
+    if (!confirmedLiveTradeSale(stats) || recordedSaleForStats(stats)) return null;
+    if (stats.tradeUnmatchedItems || !Number.isFinite(stats.tradeNetCash) || stats.tradeNetCash <= 0) return null;
     const plan = ledgerSalePlan(stats);
     if (!plan.fullCoverage) {
       if (plan.trackedQuantity > 0) {
-        stats.notes.push(`Completed trade detected, but ${plan.untrackedQuantity} sold item${plan.untrackedQuantity === 1 ? '' : 's'} are not covered by the ledger. Record manually after review.`);
+        stats.notes.push('Completed trade detected. Review missing purchase lots before recording this sale.');
       }
       return null;
     }
@@ -9279,29 +9305,42 @@
     return null;
   }
 
-  function tradeDisplayStage(sides, completion) {
+  function tradeCountdownElapsed(id, frame, notices) {
+    // Torn can leave the original countdown unchanged for hours. Measure
+    // from the first observation, even if Scan page is pressed repeatedly.
+    const lines = [...notices, ...String(frame.innerText || '').split('\n')];
+    const durations = new Set();
+    for (const line of lines) {
+      const match = normalizeWhitespace(line).match(/^this trade expires in (?:(\d{1,2}) hours?(?: and (\d{1,2}) minutes?)?|(\d{1,2}) minutes?)[.!]?$/i);
+      if (!match) continue;
+      const minutes = Number(match[2] || match[3] || 0);
+      if (minutes < 60) durations.add(Number(match[1] || 0) * 60 + minutes);
+    }
+    const now = Date.now();
+    if (state.tradeDeadline?.id !== id) state.tradeDeadline = null;
+    if (durations.size === 1) {
+      const at = now + [...durations][0] * 60000;
+      if (!state.tradeDeadline || at < state.tradeDeadline.at) state.tradeDeadline = { id, at };
+    }
+    if (!state.tradeDeadline) return false;
+    if (now >= state.tradeDeadline.at) return true;
+    // The normal debounced scanner also wakes on visibility changes.
+    scheduleFastScan(state.tradeDeadline.at - now);
+    return false;
+  }
+
+  function tradeDisplayStage(sides, completion, signals) {
+    const { frame, controls, notices, closed } = signals;
+    if (closed) return closed;
     if (completion.completed) return 'completed';
     const step = completion.routeStep;
-    const history = step === 'logview';
-    if (!history && step !== 'view' && step !== 'initiatetrade') return null;
-    const frames = [...document.querySelectorAll('.trade-cont')].filter(visibleElement);
-    const frame = frames.length === 1 ? frames[0] : null;
-    const controls = frame ? [...frame.querySelectorAll('a[href*="step=add"]')].filter(visibleElement) : [];
-    // Ignore the global event feed, other trades and countdowns. An active
-    // editor takes precedence over a stale notice from the previous trade.
-    const area = frame?.parentElement || document.querySelector('.content-wrapper');
-    if (!controls.length && frames.length <= 1 && area) {
-      const notices = area.querySelectorAll('[role="alert"], .info-msg');
-      if ([...notices].some(node => visibleElement(node)
-        && /^(?:(?:this|the|your) )?trade (?:has )?expired[.!]?$/i.test(normalizeWhitespace(node.innerText)))) {
-        return 'expired';
-      }
-    }
-    if (history) return 'history';
+    if (step === 'logview') return 'history';
+    if (step !== 'view' && step !== 'initiatetrade') return null;
     if (!controls.length) return null;
-    const ids = controls.map(link => link.getAttribute('href')?.match(/[?&#]ID=(\d+)/i)?.[1]);
-    const id = tradeIdFromLocation() || ids[0];
-    if (!id || ids.some(value => value !== id)) return null;
+    const ids = controls.map(link => link.getAttribute('href')?.match(/[?&#]ID=([1-9]\d*)(?:[?&#]|$)/i)?.[1]);
+    const id = tradeIdFromLocation(ids[0]);
+    if (!id || ids.some(value => value !== id)) return sides.length >= 2 ? 'stale' : null;
+    if (tradeCountdownElapsed(id, frame, notices)) return 'stale';
     const columns = [...frame.querySelectorAll('.user.left, .user.right')].filter(visibleElement);
     if (columns.length !== 2 || columns[0] === columns[1]
       || !['left', 'right'].every(key => columns.some(column => column.className.split(/\s+/).includes(key)))) return null;
@@ -9313,12 +9352,13 @@
   function scanTrade(stats) {
     const sides = tradeSideCandidates();
     stats.tradeSideCandidates = sides.length;
-    const completion = tradeCompletionState();
+    const signals = tradePageSignals();
+    const completion = tradeCompletionState(signals);
     stats.tradeCompleted = completion.completed;
     stats.tradeCompletionSource = completion.source || null;
-    stats.tradeStage = tradeDisplayStage(sides, completion);
-    if (stats.tradeStage === 'expired') {
-      stats.tradeStatus = 'expired';
+    stats.tradeStage = tradeDisplayStage(sides, completion, signals);
+    if (signals.closed || stats.tradeStage === 'stale') {
+      stats.tradeStatus = stats.tradeStage;
       return;
     }
     if (sides.length < 2) {
@@ -9397,7 +9437,7 @@
     const netCash = !stats.tradeIncomingItemRows && Number.isFinite(traderCash) && Number.isFinite(myCash)
       ? traderCash - myCash
       : null;
-    const comparable = matched.length > 0 && !unmatched.length && Number.isFinite(netCash);
+    const comparable = matched.length > 0 && !unmatched.length && Number.isFinite(netCash) && netCash > 0;
     const difference = comparable ? netCash - totals.targetTotal : null;
     const effectivePercent = comparable && totals.marketTotal > 0
       ? netCash / totals.marketTotal * 100
@@ -9439,9 +9479,9 @@
     } else if (!Number.isFinite(myCash)) {
       stats.tradeStatus = 'incomplete';
       stats.notes.push('Your cash amount is unknown. Waiting for both sides of the trade.');
-    } else if (!Number.isFinite(traderCash)) {
+    } else if (!Number.isFinite(traderCash) || netCash <= 0) {
       stats.tradeStatus = 'pending';
-      stats.notes.push('Your 99% target is ready; no cash offer was detected on the trader side yet.');
+      stats.notes.push('No positive net payment detected. The sale estimate is unavailable.');
     } else if (difference >= 0) {
       stats.tradeStatus = 'good';
     } else {
@@ -10529,6 +10569,7 @@
   }
 
   function scanPage() {
+    clearTimeout(state.scanTimer);
     state.scanTimer = null;
     state.scanDueAt = 0;
     state.lastScanStartedAt = Date.now();
@@ -15781,7 +15822,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
   }
 
   function tradeStageOnly(stats) {
-    return stats.tradeStage === 'expired' || stats.tradeStage === 'open-empty'
+    return ['expired', 'unavailable', 'no-trades', 'stale', 'open-empty'].includes(stats.tradeStage)
       || (stats.tradeStage === 'one-sided' && stats.tradeSideCandidates < 2);
   }
 
@@ -15794,6 +15835,9 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       history: 'Trade history',
       completed: 'Trade completed',
       expired: 'Trade expired. Live exit comparison is off.',
+      unavailable: 'Trade unavailable. It may have expired.',
+      'no-trades': 'No active trades.',
+      stale: 'Trade status may be out of date. Check Trades.',
     }[stats.tradeStage];
     const stageNotice = stageLabel ? `<div class="tsimm-note">${escapeHtml(stageLabel)}</div>` : '';
     if (tradeStageOnly(stats)) return stageNotice;
@@ -15832,7 +15876,9 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
     const saleProfitClass = saleProfitValue === null
       ? 'tsimm-trade-diff-pending'
       : (saleProfitValue >= 0 ? 'tsimm-trade-diff-good' : 'tsimm-trade-diff-loss');
-    const saleProfitLabel = stats.tradeLedgerFullCoverage ? 'Actual sale profit' : 'Tracked sale profit';
+    const saleProfitLabel = stats.tradeSaleRecorded
+      ? (stats.tradeLedgerFullCoverage ? 'Actual sale profit' : 'Tracked sale profit')
+      : (stats.tradeLedgerFullCoverage ? 'Estimated sale profit' : 'Estimated tracked profit');
     const saleStateText = stats.tradeSaleRecorded
       ? 'Recorded'
       : stats.tradeCompleted ? 'Completed, not recorded'
@@ -15843,10 +15889,10 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
           ...stats.tradeUnmatched.map((item) => `<div class="tsimm-trade-item-line tsimm-trade-unmatched"><span>Unmatched: ${escapeHtml(item.name)} × ${escapeHtml(formatInteger(item.quantity))}</span><strong>?</strong></div>`),
         ].join('')
       : '';
-    const canRecord = !stats.tradeSaleRecorded
+    const canRecord = !stats.tradeSaleRecorded && stats.tradeLedgerFullCoverage && confirmedLiveTradeSale(stats)
       && stats.tradeMatchedItems > 0
       && !stats.tradeUnmatchedItems
-      && optionalFiniteNumber(stats.tradeNetCash) !== null
+      && Number.isFinite(stats.tradeNetCash) && stats.tradeNetCash > 0
       && stats.tradeLedgerTrackedQuantity > 0;
     return `
       <div class="tsimm-trade-card tsimm-trade-${escapeHtml(status)}">
@@ -16044,21 +16090,20 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
         });
       } else if (action === 'trade-record-sale') {
         const stats = state.lastScan;
-        const plan = ledgerSalePlan(stats);
-        if (!plan.trackedQuantity) {
-          toast('No open ledger lots matched this trade.');
+        if (!confirmedLiveTradeSale(stats)) {
+          toast('Check Trades. Completion could not be verified for this trade.');
           return;
         }
-        const profitText = Number.isFinite(plan.realizedProfit)
-          ? `${plan.realizedProfit >= 0 ? '+' : ''}${formatMoney(plan.realizedProfit)}`
-          : `${plan.trackedProfit >= 0 ? '+' : ''}${formatMoney(plan.trackedProfit)} tracked profit`;
-        const coverageWarning = plan.fullCoverage
-          ? ''
-          : `\n\nWarning: ${plan.untrackedQuantity} sold item${plan.untrackedQuantity === 1 ? '' : 's'} are not covered by the ledger.`;
-        if (confirm(`Record this completed trade sale?\n\nLedger cost basis: ${formatMoney(plan.trackedCostBasis)}\nSale profit: ${profitText}${coverageWarning}`)) {
+        const plan = ledgerSalePlan(stats);
+        if (!plan.fullCoverage || !plan.trackedQuantity) {
+          toast('Review missing purchase lots before recording this sale.');
+          return;
+        }
+        const profitText = `${plan.realizedProfit >= 0 ? '+' : ''}${formatMoney(plan.realizedProfit)}`;
+        if (confirm(`Record this completed trade sale?\n\nLedger cost basis: ${formatMoney(plan.trackedCostBasis)}\nSale profit: ${profitText}`)) {
           try {
-            const sale = recordTradeSale(stats, plan.fullCoverage ? 'manual-completed-trade' : 'manual-partial-trade');
-            toast(`Sale recorded. ${sale.fullCoverage ? 'Profit' : 'Tracked profit'} ${Number(sale.realizedProfit ?? sale.trackedProfit) >= 0 ? '+' : ''}${formatMoney(sale.realizedProfit ?? sale.trackedProfit)}.`);
+            const sale = recordTradeSale(stats);
+            toast(`Sale recorded. Profit ${sale.realizedProfit >= 0 ? '+' : ''}${formatMoney(sale.realizedProfit)}.`);
             scanPage();
           } catch (error) {
             toast(error?.message || 'Sale recording failed.');

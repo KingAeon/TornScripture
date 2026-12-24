@@ -39,7 +39,7 @@ function side(position, heading, items, cash) {
 }
 
 function page({ rows = [], catalog = [], step = 'view', cash = '$10,000 in trade',
-  ownCash = 'No money in trade', received = [], market = false, completed = false } = {}) {
+  ownCash = 'No money in trade', received = [], market = false, completed = false, clock = {} } = {}) {
   const storage = new Map();
   const panels = new Map();
   const left = side('left', 'Your items', rows, ownCash);
@@ -74,7 +74,7 @@ function page({ rows = [], catalog = [], step = 'view', cash = '$10,000 in trade
       setItem: (key, value) => storage.set(key, String(value)),
       removeItem: key => storage.delete(key),
     },
-    setTimeout() {}, clearTimeout() {},
+    setTimeout() {}, clearTimeout() {}, ...clock,
   });
   source.runInContext(context);
   const imm = context.__TS_IMM_TEST_EXPORTS__;
@@ -445,4 +445,226 @@ test('repeated incomplete scans can recover when missing prices arrive', () => {
   assert.equal(stats.tradeStatus, 'good');
   assert.match(text, /2 of 2 priced/);
   assert.doesNotMatch(text, /Market subtotal|Price all items/);
+});
+
+const finalMessage = 'Trade was accepted and is now complete!';
+const missingMessage = 'No trade was found. It may have expired, in which case the goods will be returned to you within 15 minutes.';
+
+function noticePage(message, hash = '#/step=view&ID=2001') {
+  const fixture = page();
+  fixture.location.hash = hash;
+  const area = new Element(message);
+  area.querySelectorAll = selector => selector.includes('.info-msg') ? [new Element(message)] : [];
+  fixture.document.querySelector = selector => selector === '.content-wrapper' ? area : null;
+  fixture.document.querySelectorAll = () => [];
+  fixture.document.body.innerText = message;
+  return fixture;
+}
+
+function pricedEditor(cash = '$990 in trade', clock) {
+  const fixture = tradePanel({ catalog: [apple], clock });
+  fixture.offer(fixture.left, ['No money in trade', 'Apple x10', 'No properties in trade']);
+  fixture.offer(fixture.right, [cash, 'No items in trade', 'No properties in trade']);
+  return fixture;
+}
+
+test('missing trade, empty index and unreadable page give distinct guidance', () => {
+  for (const [message, hash, expected] of [
+    [missingMessage, undefined, /Trade unavailable\. It may have expired/],
+    ['You have no current trades.', '', /No active trades/],
+    ['Loading…', undefined, /Trade sides were not recognized/],
+  ]) {
+    const { scan, state, storage } = noticePage(message, hash);
+    const before = JSON.stringify(state.ledger);
+    for (let i = 0; i < 2; i++) {
+      const { text, stats } = scan();
+      assert.match(text, expected);
+      assert.equal(stats.tradeCompleted, false);
+      if (message !== 'Loading…') assert.doesNotMatch(text, /Trade expired|not recognized|Preview|Record completed sale/);
+    }
+    assert.equal(storage.has(pendingKey), false);
+    assert.equal(JSON.stringify(state.ledger), before);
+  }
+});
+
+test('one deadline survives rescans, wakes the existing scanner and never claims expiry', () => {
+  let now = Date.now();
+  const tasks = new Map();
+  const fixture = pricedEditor(undefined, {
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, delay) { tasks.set(fn, now + delay); return fn; },
+    clearTimeout(fn) { tasks.delete(fn); },
+  });
+  const { scan, ui, state, location, imm } = fixture;
+  const before = JSON.stringify(state.ledger);
+  const deadline = now + 358 * 60000;
+  ui.notices = [new Element('This trade expires in 5 hours and 58 minutes.')];
+  const open = scan().stats;
+  assert.equal(open.tradeStage, 'two-sided');
+  now = deadline - 60000;
+  assert.match(scan().text, /Trade open/);
+  assert.equal(tasks.size, 1);
+  const [[wake, due]] = tasks;
+  assert.equal(due, deadline);
+  now = due;
+  tasks.delete(wake);
+  wake();
+  assert.equal(state.lastScan.tradeStage, 'stale');
+  assert.equal(tasks.size, 0);
+  const { stats, text } = scan();
+  assert.match(text, /Trade status may be out of date/);
+  assert.doesNotMatch(text, /Trade expired|Trade open|Preview|Record completed sale|Current route wins|under target/);
+  assert.equal(stats.tradeExitAudit, null);
+  assert.equal(stats.tradeSaleProfit, null);
+  assert.throws(() => imm.recordTradeSale(open), /completion/i);
+  assert.equal(JSON.stringify(state.ledger), before);
+  location.hash = '#/step=view&ID=2002';
+  ui.controls[0].getAttribute = () => 'trade.php#step=add&ID=2002';
+  assert.equal(scan().stats.tradeStage, 'two-sided');
+});
+
+test('initiation uses the editor ID, and a tab returning late does not reload or restart the clock', () => {
+  let now = Date.now();
+  const { scan, ui, location } = tradePanel({ clock: { Date: class extends Date { static now() { return now; } } } });
+  location.hash = '#/step=initiateTrade&inserter=123';
+  const url = location.href;
+  ui.notices = [new Element('This trade expires in 6 hours and 0 minutes')];
+  assert.match(scan().text, /Neither party/);
+  now += 7 * 3600000;
+  assert.match(scan().text, /out of date/);
+  assert.equal(location.href, url);
+});
+
+test('an unrelated message, a missing notice from another trade or an ambiguous countdown cannot close a live editor', () => {
+  const { scan, ui, document, state } = pricedEditor();
+  document.body.innerText = 'Chat\n' + finalMessage;
+  ui.notices = [new Element(missingMessage), new Element('This trade expires in 0 minutes.'), new Element('This trade expires in 1 hour.')];
+  assert.equal(scan().stats.tradeStage, 'two-sided');
+  assert.equal(state.ledger.sales.length, 0);
+  ui.notices = [new Element(finalMessage)];
+  assert.equal(scan().stats.tradeCompleted, false);
+  assert.equal(state.ledger.sales.length, 0);
+});
+
+test('one-sided and fully priced open offers cannot be booked through the sale writer', () => {
+  for (const cash of ['No money in trade', '$990 in trade']) {
+    const { scan, imm, state, storage } = pricedEditor(cash);
+    const before = JSON.stringify(state.ledger);
+    const { stats, text } = scan();
+    for (const method of ['manual-completed-trade', 'manual-partial-trade', 'auto-completed-trade', 'manual-missed-sale-recovery']) {
+      assert.throws(() => imm.recordTradeSale(stats, method), /completion/i);
+    }
+    assert.doesNotMatch(text, /Actual sale profit|Record completed sale/);
+    assert.equal(stats.tradeCompleted, false);
+    assert.equal(storage.has(pendingKey), false);
+    assert.equal(JSON.stringify(state.ledger), before);
+    if (cash.startsWith('$')) {
+      assert.match(text, /Estimated sale profit \+\$240/);
+      assert.equal(stats.tradeDifference, 0);
+    } else {
+      assert.equal(stats.tradeStatus, 'pending');
+      assert.equal(stats.tradeSaleProfit, null);
+      assert.equal(stats.tradeDifference, null);
+      assert.doesNotMatch(text, /under target/);
+    }
+  }
+});
+
+test('an unconfirmed log and page-wide completion text are never proof of sale', () => {
+  const { scan, state, imm, document } = page({ step: 'logview', rows: ['Apple x10'], catalog: [apple] });
+  const before = JSON.stringify(state.ledger);
+  document.body.innerText = 'Another trade\n' + finalMessage;
+  const { stats, text } = scan();
+  assert.equal(stats.tradeCompleted, false);
+  assert.doesNotMatch(text, /Record completed sale|Actual sale profit/);
+  assert.throws(() => imm.recordTradeSale(stats), /completion/i);
+  assert.equal(JSON.stringify(state.ledger), before);
+});
+
+test('a fresh scoped completion for the same trade records once and preserves realized profit', () => {
+  const { scan, ui, state } = pricedEditor();
+  scan();
+  ui.controls = [];
+  ui.notices = [new Element(finalMessage)];
+  const first = scan();
+  assert.equal(first.stats.tradeCompleted, true);
+  assert.equal(first.stats.tradeSaleRecorded, true);
+  assert.match(scan().text, /Actual sale profit \+\$240/);
+  assert.equal(state.ledger.sales.length, 1);
+  assert.equal(state.ledger.lots[0].remainingQuantity, 0);
+});
+
+test('a changed ID or vanished completion is rechecked at the point of recording', () => {
+  for (const changedId of [false, true]) {
+    const { imm, ui, state, location } = pricedEditor();
+    ui.controls = [];
+    ui.notices = [new Element(finalMessage)];
+    const stats = imm.emptyScanStats();
+    stats.pageType = 'trade';
+    imm.scanTrade(stats);
+    assert.equal(stats.tradeCompleted, true);
+    if (changedId) location.hash = '#/step=view&ID=2002';
+    else ui.notices = [new Element(missingMessage)];
+    assert.throws(() => imm.recordTradeSale(stats), /completion/i);
+    assert.equal(imm.maybeAutoRecordCompletedTrade(stats), null);
+    assert.equal(state.ledger.lots[0].remainingQuantity, 10);
+    assert.equal(state.ledger.sales.length, 0);
+  }
+});
+
+test('even final wording cannot turn a zero or negative net payment into a sale', () => {
+  for (const ownCash of ['No money in trade', '$20 in trade']) {
+    const { scan, state } = page({ completed: true, rows: ['Apple x10'], catalog: [apple], ownCash, cash: 'No money in trade' });
+    assert.doesNotMatch(scan().text, /Record completed sale|Actual sale profit/);
+    assert.equal(state.ledger.lots[0].remainingQuantity, 10);
+    assert.equal(state.ledger.sales.length, 0);
+  }
+});
+
+test('a cash offer left on screen during an ID change cannot supply a current verdict', () => {
+  const { location, scan, ui } = pricedEditor();
+  assert.match(scan().text, /Current route wins/);
+  location.hash = '#/step=view&ID=2002';
+  assert.doesNotMatch(scan().text, /Current route wins|99% protected|Trade open/);
+  ui.controls[0].getAttribute = () => 'trade.php#step=add&ID=2002';
+  assert.match(scan().text, /Current route wins/);
+});
+
+test('a pending snapshot requires one matching trade ID even with a final notice', () => {
+  const source = pricedEditor();
+  const pending = source.imm.savePendingTradeSaleFromStats(source.scan().stats);
+  assert.equal(pending.tradeId, '2001');
+  for (const hash of ['#/step=accept2', '#/step=accept2&ID=2002', '#/step=accept2&ID=2001&ID=2002']) {
+    const { scan, state, storage } = noticePage(finalMessage, hash);
+    storage.set(pendingKey, JSON.stringify(pending));
+    scan();
+    assert.equal(state.ledger.lots[0].remainingQuantity, 10);
+    assert.equal(state.ledger.sales.length, 0);
+    assert.equal(storage.get(pendingKey), JSON.stringify(pending));
+  }
+});
+
+test('an incomplete lot match cannot consume the covered portion of a live sale', () => {
+  const { scan, state, imm } = page({ completed: true, rows: ['Apple x11'], cash: '$1,089 in trade', catalog: [apple] });
+  const { text, stats } = scan();
+  assert.equal(stats.tradeCompleted, true);
+  assert.doesNotMatch(text, /Record completed sale/);
+  assert.throws(() => imm.recordTradeSale(stats, 'manual-partial-trade'), /missing purchase lots/i);
+  assert.equal(state.ledger.sales.length, 0);
+  assert.equal(state.ledger.lots[0].remainingQuantity, 10);
+});
+
+test('independently reviewed missed-sale recovery still records once without a live editor', () => {
+  const { imm, state } = noticePage(missingMessage);
+  const recovered = {
+    ...imm.emptyScanStats(), pageType: 'trade', tradeId: 'recovery-123456789',
+    tradeItems: [{ itemId: 101, name: 'Apple', quantity: 10, targetEach: 99, targetTotal: 990 }],
+    tradeCounterparty: 'Buyer', tradeMatchedItems: 1, tradeNetCash: 990, tradeMyCash: 0, tradeTraderCash: 990,
+  };
+  const method = 'manual-missed-sale-recovery';
+  const sale = imm.recordTradeSale(recovered, method);
+  assert.equal(sale.captureMethod, method);
+  assert.equal(imm.recordTradeSale(recovered, method).id, sale.id);
+  assert.equal(state.ledger.sales.length, 1);
+  assert.equal(state.ledger.lots[0].remainingQuantity, 0);
 });

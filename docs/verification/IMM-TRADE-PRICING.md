@@ -10,7 +10,7 @@ The trade scanner now keeps unknown types in its coverage count, including group
 
 The two cash fields remain independent. Missing cash stays unknown. If the other side also offers detected items, the panel can still show the cash difference, but IMM has no supported cash-only sale proceeds to pass to the ledger. A zero-dollar offer cannot create a live unit quote. Past trade logs and completed trades no longer supply fresh exit recommendations. A log URL still cannot establish completion.
 
-The preview uses previously recorded values when available. For an incomplete transaction it skips projected profit. The release’s FIFO planner, sale writers, confirmation controls, completion rules, API recovery, and storage formats remain unchanged. There are no new network requests, permissions, timers, listeners, observers or persistent keys.
+The preview uses previously recorded values when available. For an incomplete transaction it skips projected profit. Phase 1C also checks completion before a live sale can reach the FIFO planner for recording. The existing FIFO allocation algorithm, API recovery transaction and storage formats are unchanged.
 
 ## Field-test correction
 
@@ -18,7 +18,26 @@ Chrome testing of the first draft (`fda6997d`) found two misleading messages. An
 
 The revised draft shows “🟡 Trade open — Neither party has added an offer yet.” when the active editor and both native columns support it. It distinguishes one offer from two without naming a party based on a placeholder. The visual state never supplies a cash value, trade ID or participant to the Ledger. Conflicting edit links, missing columns and unrecognized layouts keep the existing fallback. Property-only offers without clear item or cash data may continue to use that fallback.
 
-Past receipts take precedence over unpriced-item advice. The history label alone cannot establish completion. An explicit expiry alert in the trade area can show “Trade expired” when no active editor is visible. A countdown, missing offer or old notification is insufficient. The expiry alert wording and layout still need confirmation on Torn.
+Past receipts take precedence over unpriced-item advice. The history label alone cannot establish completion. An explicit expiry alert in the trade area can show “Trade expired” when no active editor is visible. A countdown, missing offer or old notification is insufficient. The exact definitive expiry alert still needs confirmation on Torn.
+
+## Phase 1C · Trade status and ledger protection
+
+In the Phase 1B Chrome check, two old editor tabs retained their Add links and unchanged countdowns. Rescanning still showed open trades. Fresh View links reported possible expiration. The trade list showed no current trades. These observations establish a stale page and unavailable trades. Only a definitive Torn notice can establish expiration.
+
+A separate in-memory test on `dfa48a7e` used 10 items costing $75 each. With one offer and no money, the panel showed a $750 loss and the manual writer consumed all 10 units if invoked. A $990 offer could also be recorded before completion. Scanning those offers alone left lots untouched.
+
+| Evidence | Expected behavior |
+| --- | --- |
+| Unchanged countdown for a matching editor | Honor the earliest observed deadline for the current ID in this tab. At that point, show “Trade status may be out of date. Check Trades.” Hide live verdicts and sale actions. |
+| No reliable countdown | Do not invent a deadline. Independent completion checks still apply. |
+| Torn reports no trade found and possible expiration | Show “Trade unavailable. It may have expired.” |
+| Empty trade index | Show “No active trades.” An unfamiliar layout still gets diagnostics. |
+| Open, one-sided or historical offer | No live sale recording. A supported positive offer can show estimated profit. An unpaid offer shows no projected loss. |
+| Final trade notice | Recheck the notice and current ID before recording. Require positive proceeds, complete pricing and full tracked quantities. Preserve deduplication and recorded profit. |
+
+The editor countdown reuses the existing scheduled scan and visibility rescan. It adds no polling, gameplay actions, reloads, network endpoints, listeners, observers, storage keys or schema changes. Closing the tab loses the deadline. The warning can be early or late because Torn displays rounded minutes, a tab may sleep, or IMM may first observe an already old page.
+
+An active editor, a log URL and completion words embedded in other page text cannot authorize a sale. A pending snapshot must have the same unambiguous ID as the current trade. Missing lots require review before recording. The independently confirmed missed-sale and API recovery paths remain available. A final message in an unfamiliar layout may require recovery instead of automatic recording.
 
 ## Automated checks
 
@@ -29,12 +48,13 @@ The complete 213-file baseline matched Git tree `c3cf08587ed5e1ab60f2fa84b34e0ef
 | `node --check TornScripture-Item-Market-Margin.user.js` | Passed |
 | `node --test tests/*.test.js` before the patch | 472/472 passed |
 | `node --test tests/*.test.js` on the first draft | 492/492 passed |
-| `node --test tests/imm-trade-pricing.test.js` | 26/26 passed |
-| `node --test tests/imm-trade-pricing.test.js tests/imm-api-trade-recovery.test.js` | 259/259 passed |
-| `node --test tests/*.test.js` with the correction | 498/498 passed |
+| `node --test tests/*.test.js` before Phase 1C | 498/498 passed |
+| `node --test tests/imm-trade-pricing.test.js` | 39/39 passed |
+| `node --test tests/imm-trade-pricing.test.js tests/imm-api-trade-recovery.test.js` | 272/272 passed |
+| `node --test tests/*.test.js` on Phase 1C | 511/511 passed |
 | `git diff --cached --check` | Passed |
 
-The original 20 fixtures produced 16 failures and four passing controls on the public baseline with only the test-mode `scanPage` export added. The expanded 26 fixtures produced five failures and 21 passes on the first draft. These cases exercise the userscript in an isolated Node VM with synthetic page elements and memory-only storage. They do not certify real device behavior.
+The original 20 fixtures produced 16 failures and four passing controls on the public baseline with only the test-mode `scanPage` export added. The expanded 26 fixtures produced five failures and 21 passes on the first draft. Against the unmodified Phase 1B userscript, 12 of the 13 added checks failed. The independent missed-sale control passed. These cases exercise the userscript in an isolated Node VM with synthetic page elements and memory-only storage. They do not certify real device behavior.
 
 ## Manual checks before release
 
@@ -46,11 +66,13 @@ Use the exact PR head in an isolated test profile with the production copy disab
 4. View a trade with items on both sides. Verify the mixed-offer notice and unavailable sale estimate. Open a historical log and check for the absence of live recommendations. Reopen it and check for duplicate records.
 5. Open an existing empty trade through View. Confirm the empty-trade message without a side-detection error, projected profit or record button. Check one- and two-sided offers when available. Confirm the panel updates on rescan. Avoid reloading a trade initiation link.
 6. Check an unpriced receipt for the history notice with live comparisons off. Check an explicitly expired trade for the expiry notice, then return to a different open trade. The expired state should clear. No sale should be created.
-7. Compare Ledger Integrity, lots and sale counts with the starting snapshot. Check that touch controls, the companion report and the panel position still work.
+7. Keep a View tab open across its displayed deadline. Check the warning on return and after Scan page. Reopen the same ID from Trades if available. Check the possible-expiration wording and the empty index. A different active trade must not inherit that warning.
+8. In an isolated profile with matching lots, compare an open item offer with no money and a priced offer with positive cash. Neither can show a Record completed sale action. Only the latter can show an estimated profit. Keep testing read-only. Check actual completion and retry with fixtures or an independently available confirmed example.
+9. Compare Ledger Integrity, lots and sale counts with the starting snapshot. Check that touch controls, the companion report and the panel position still work.
 
 ## Limits and rollback
 
 - This change can only account for rows Torn exposes and IMM recognizes. It does not rebuild the market parser, velocity calculation or drag handler.
-- A separate baseline issue surfaced in the tests. During a normal page scan the pending-sale writer checks the page type before the scanner assigns it. The direct writer accepts a complete trade, but the scan can skip saving the snapshot. This patch leaves that sequence unchanged. Review it separately with identity, stale snapshot, completion, duplicate and FIFO checks before enabling any extra writes.
+- A separate baseline issue surfaced in the tests. During a normal page scan the pending-sale writer checks the page type before the scanner assigns it. The direct writer accepts a complete trade, but the scan can skip saving the snapshot. This patch keeps that call order unchanged and tightens the checks on saved evidence. Review the ordering separately before enabling extra writes.
 - The divergent Black Ledger draft #139 also edits the audit function. Preserve its historical-price restrictions during any later reconciliation.
 - To roll back the test, disable this copy and re-enable the [pinned 0.19.41 build](https://raw.githubusercontent.com/KingAeon/TornScripture/da65f019659bb9c5e267a9ed809603d5bd50b3f3/TornScripture-Item-Market-Margin.user.js). No schema migration or storage reset is needed. Do not run two copies at once.
