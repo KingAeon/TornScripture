@@ -668,3 +668,62 @@ test('independently reviewed missed-sale recovery still records once without a l
   assert.equal(state.ledger.sales.length, 1);
   assert.equal(state.ledger.lots[0].remainingQuantity, 0);
 });
+
+function nativeLink(href, label = '') {
+  const node = new Element(label);
+  node.href = new URL(href, 'https://www.torn.com/').href;
+  node.getAttribute = key => key === 'href' ? href : null;
+  return node;
+}
+
+function currentList(hash = '') {
+  const fixture = noticePage('', hash);
+  const view = nativeLink('trade.php#step=view&ID=2001');
+  const ui = { rows: [view] };
+  fixture.document.querySelectorAll = selector =>
+    selector.includes('ul.trades-cont.current') && selector.includes('step=view') ? ui.rows : [];
+  return { ...fixture, ui };
+}
+
+test('current trades are a navigation list, even when Torn repeats a row or lists two IDs', () => {
+  const { ui, scan, state, storage } = currentList();
+  const before = JSON.stringify(state.ledger);
+  for (const extra of [[], [nativeLink('trade.php#/step=view&ID=2001')], [nativeLink('trade.php#step=view&ID=2002')]]) {
+    ui.rows = [ui.rows[0], ...extra];
+    const { stats, text } = scan();
+    assert.match(text, /Open a trade to inspect its offers/);
+    assert.doesNotMatch(text, /Trade sides|Preview|Trade manifest|Record completed sale|Trade open|No active trades/);
+    assert.equal(stats.tradeId, null);
+    assert.equal(stats.tradeExitAudit, null);
+    assert.equal(stats.tradeCompleted, false);
+    assert.equal(storage.has(pendingKey), false);
+    assert.equal(JSON.stringify(state.ledger), before);
+  }
+});
+
+test('missing, hidden, unrelated or malformed links cannot hide a genuine diagnostic', () => {
+  const { ui, scan, location } = currentList();
+  const hidden = nativeLink('trade.php#step=view&ID=123');
+  hidden.getBoundingClientRect = () => ({ width: 0, height: 0 });
+  for (const row of [hidden, nativeLink('trade.php#step=logview&ID=123'), nativeLink('trade.php#step=view&ID=bad'),
+    nativeLink('trade.php#step=view&ID=111&ID=222'), nativeLink('https://example.org/trade.php#step=view&ID=1')]) {
+    ui.rows = [row];
+    assert.match(scan().text, /Trade sides were not recognized/);
+  }
+  ui.rows = [nativeLink('trade.php#step=view&ID=2001')];
+  location.hash = '#step=view&ID=2001';
+  assert.match(scan().text, /Trade sides were not recognized/);
+  location.hash = '';
+  assert.match(scan().text, /Open a trade to inspect its offers/);
+});
+
+test('ordinary offer scans do not persist an unconfirmed snapshot or silently consume a withdrawn offer', () => {
+  const editor = pricedEditor();
+  const before = JSON.stringify(editor.state.ledger);
+  assert.equal(editor.scan().stats.tradeNetCash, 990);
+  assert.equal(editor.storage.has(pendingKey), false);
+  editor.offer(editor.right, ['No money in trade', 'No items in trade', 'No properties in trade']);
+  editor.scan();
+  assert.equal(editor.storage.has(pendingKey), false);
+  assert.equal(JSON.stringify(editor.state.ledger), before);
+});

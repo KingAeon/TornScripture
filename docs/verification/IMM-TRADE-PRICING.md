@@ -39,6 +39,19 @@ The editor countdown reuses the existing scheduled scan and visibility rescan. I
 
 An active editor, a log URL and completion words embedded in other page text cannot authorize a sale. A pending snapshot must have the same unambiguous ID as the current trade. Missing lots require review before recording. The independently confirmed missed-sale and API recovery paths remain available. A final message in an unfamiliar layout may require recovery instead of automatic recording.
 
+## Phase 1D · Current trades and pending sales
+
+The current-trades index can contain two visible lists for one trade. With no editor open, a visible native Torn View link inside a current list now gives “Open a trade to inspect its offers.” Duplicate rows and multiple IDs do not select a partner, count trades or establish a sale. An empty index keeps its own message. A page with no usable evidence keeps its diagnostic.
+
+The pending-sale writer checks the page type before a normal scan assigns it. A valid offer can therefore go unsaved. In an isolated replay, a seller offered 10 units at a cost of $75 each. The buyer offered $990 and withdrew the payment. A same-ID completion message then arrived without item rows.
+
+| Simulated path | Sales created | Units left |
+| --- | --- | --- |
+| Existing scan order, no saved offer | 0 | 10 |
+| Invoking the writer after each scan | 1 at the withdrawn $990 | 0 |
+
+The second path kept an obsolete offer when the payment disappeared. A matching trade ID proves which trade finished. It cannot establish the final contents. Keep the existing write order. Do not enable more snapshot writes without independent evidence of the final terms, invalidation on changes and duplicate protection. A missed sale may still need reviewed recovery. No real inventory was used.
+
 ## Automated checks
 
 The complete 213-file baseline matched Git tree `c3cf08587ed5e1ab60f2fa84b34e0efbc7ae2f9b`. Node v24.24.0 ran the following checks.
@@ -49,9 +62,10 @@ The complete 213-file baseline matched Git tree `c3cf08587ed5e1ab60f2fa84b34e0ef
 | `node --test tests/*.test.js` before the patch | 472/472 passed |
 | `node --test tests/*.test.js` on the first draft | 492/492 passed |
 | `node --test tests/*.test.js` before Phase 1C | 498/498 passed |
-| `node --test tests/imm-trade-pricing.test.js` | 39/39 passed |
-| `node --test tests/imm-trade-pricing.test.js tests/imm-api-trade-recovery.test.js` | 272/272 passed |
+| `node --test tests/imm-trade-pricing.test.js` | 42/42 passed |
+| `node --test tests/imm-trade-pricing.test.js tests/imm-api-trade-recovery.test.js` | 275/275 passed |
 | `node --test tests/*.test.js` on Phase 1C | 511/511 passed |
+| `node --test tests/*.test.js` on Phase 1D, list and snapshot control | 514/514 passed |
 | `git diff --cached --check` | Passed |
 
 The original 20 fixtures produced 16 failures and four passing controls on the public baseline with only the test-mode `scanPage` export added. The expanded 26 fixtures produced five failures and 21 passes on the first draft. Against the unmodified Phase 1B userscript, 12 of the 13 added checks failed. The independent missed-sale control passed. These cases exercise the userscript in an isolated Node VM with synthetic page elements and memory-only storage. They do not certify real device behavior.
@@ -68,11 +82,11 @@ Use the exact PR head in an isolated test profile with the production copy disab
 6. Check an unpriced receipt for the history notice with live comparisons off. Check an explicitly expired trade for the expiry notice, then return to a different open trade. The expired state should clear. No sale should be created.
 7. Keep a View tab open across its displayed deadline. Check the warning on return and after Scan page. Reopen the same ID from Trades if available. Check the possible-expiration wording and the empty index. A different active trade must not inherit that warning.
 8. In an isolated profile with matching lots, compare an open item offer with no money and a priced offer with positive cash. Neither can show a Record completed sale action. Only the latter can show an estimated profit. Keep testing read-only. Check actual completion and retry with fixtures or an independently available confirmed example.
-9. Compare Ledger Integrity, lots and sale counts with the starting snapshot. Check that touch controls, the companion report and the panel position still work.
+9. Check a populated Trades list, its empty state and a single View. The list should give navigation guidance with no preview, false error or sale action.
+10. Compare Ledger Integrity, lots and sale counts with the starting snapshot. Check that touch controls, the companion report and the panel position still work.
 
 ## Limits and rollback
 
 - This change can only account for rows Torn exposes and IMM recognizes. It does not rebuild the market parser, velocity calculation or drag handler.
-- A separate baseline issue surfaced in the tests. During a normal page scan the pending-sale writer checks the page type before the scanner assigns it. The direct writer accepts a complete trade, but the scan can skip saving the snapshot. This patch keeps that call order unchanged and tightens the checks on saved evidence. Review the ordering separately before enabling extra writes.
 - The divergent Black Ledger draft #139 also edits the audit function. Preserve its historical-price restrictions during any later reconciliation.
 - To roll back the test, disable this copy and re-enable the [pinned 0.19.41 build](https://raw.githubusercontent.com/KingAeon/TornScripture/da65f019659bb9c5e267a9ed809603d5bd50b3f3/TornScripture-Item-Market-Margin.user.js). No schema migration or storage reset is needed. Do not run two copies at once.

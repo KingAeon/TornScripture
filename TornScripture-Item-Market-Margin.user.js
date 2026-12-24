@@ -6303,12 +6303,24 @@
     }
   }
 
-  function tradeIdFromLocation(fallback = '') {
+  function tradeIdFromUrl(href, fallback = '') {
     // A query and hash can coexist during navigation. Never pick the first
     // ID when the page refers to two different trades.
-    const ids = [...String(location.href || '').matchAll(/[?&#]\/?ID=([^?&#]*)/gi)].map(match => match[1]);
+    const ids = [...String(href || '').matchAll(/[?&#]\/?ID=([^?&#]*)/gi)].map(match => match[1]);
     if (!ids.length) return fallback;
     return /^[1-9]\d*$/.test(ids[0]) && ids.every(id => id === ids[0]) ? ids[0] : '';
+  }
+
+  function tradeIdFromLocation(fallback = '') {
+    return tradeIdFromUrl(location.href, fallback);
+  }
+
+  function nativeTradeUrlId(value, step) {
+    const href = normalizeHttpUrl(value);
+    if (!isTornPageUrl(href)) return '';
+    const url = new URL(href);
+    const steps = new URLSearchParams(url.hash.replace(/^#\/?/, '')).getAll('step');
+    return url.pathname === '/trade.php' && steps.length === 1 && steps[0] === step ? tradeIdFromUrl(href) : '';
   }
 
   function tradeRouteStep() {
@@ -6329,27 +6341,34 @@
     const frame = frames.length === 1 ? frames[0] : null;
     const controls = frame ? [...frame.querySelectorAll('a[href*="step=add"]')].filter(visibleElement) : [];
     const area = frame?.parentElement || document.querySelector('.content-wrapper');
-    const notices = area
-      ? [...area.querySelectorAll('[role="alert"], .info-msg, .success-msg')]
-        .filter(visibleElement).map(node => normalizeWhitespace(node.innerText))
+    const noticeNodes = area
+      ? [...area.querySelectorAll('[role="alert"], .info-msg, .success-msg')].filter(visibleElement)
       : [];
+    const notices = noticeNodes.map(node => normalizeWhitespace(node.innerText));
     // A bare confirmation page may have just one message. Never match a
     // substring of the entire page, which can contain chat and old events.
     if (!notices.length && !frames.length) notices.push(normalizeWhitespace((area || document.body)?.innerText || ''));
     const idle = !controls.length && frames.length <= 1;
-    let closed = null;
+    let noticeStage = null;
     if (idle && notices.some(text => /^(?:(?:this|the|your) )?trade (?:has )?expired[.!]?$/i.test(text))) {
-      closed = 'expired';
+      noticeStage = 'expired';
     } else if (idle && notices.some(text => /^no trade was found\. it may have expired(?:, in which case the goods will be returned to you within 15 minutes)?\.?$/i.test(text))) {
-      closed = 'unavailable';
-    } else if (!frames.length && !tradeIdFromLocation() && notices.some(text => /^you have no current trades\.?$/i.test(text))) {
-      closed = 'no-trades';
+      noticeStage = 'unavailable';
+    } else if (!frames.length && !tradeIdFromLocation() && ['', 'start'].includes(tradeRouteStep())) {
+      // Torn can repeat the current-list container. A View link is navigation
+      // evidence only, never evidence of a participant or a completed sale.
+      const views = document.querySelectorAll('ul.trades-cont.current a[href*="step=view"]');
+      if ([...views].some(link => visibleElement(link) && nativeTradeUrlId(link.getAttribute('href'), 'view'))) {
+        noticeStage = 'trade-list';
+      } else if (notices.some(text => /^you have no current trades\.?$/i.test(text))) {
+        noticeStage = 'no-trades';
+      }
     }
-    return { frame, controls, notices, idle, closed };
+    return { frame, controls, noticeNodes, notices, idle, noticeStage };
   }
 
   function tradeCompletionState(signals = tradePageSignals()) {
-    const completed = signals.idle && !signals.closed && signals.notices.some(text =>
+    const completed = signals.idle && !signals.noticeStage && signals.notices.some(text =>
       /^(?:trade was accepted and is now complete|the trade (?:has been|was) (?:successfully )?completed|trade completed successfully)[.!]?$/i.test(text));
     return { completed, source: completed ? 'completed trade message' : '', routeStep: tradeRouteStep() };
   }
@@ -9330,14 +9349,14 @@
   }
 
   function tradeDisplayStage(sides, completion, signals) {
-    const { frame, controls, notices, closed } = signals;
-    if (closed) return closed;
+    const { frame, controls, notices, noticeStage } = signals;
+    if (noticeStage) return noticeStage;
     if (completion.completed) return 'completed';
     const step = completion.routeStep;
     if (step === 'logview') return 'history';
     if (step !== 'view' && step !== 'initiatetrade') return null;
     if (!controls.length) return null;
-    const ids = controls.map(link => link.getAttribute('href')?.match(/[?&#]ID=([1-9]\d*)(?:[?&#]|$)/i)?.[1]);
+    const ids = controls.map(link => nativeTradeUrlId(link.getAttribute('href'), 'add'));
     const id = tradeIdFromLocation(ids[0]);
     if (!id || ids.some(value => value !== id)) return sides.length >= 2 ? 'stale' : null;
     if (tradeCountdownElapsed(id, frame, notices)) return 'stale';
@@ -9357,7 +9376,7 @@
     stats.tradeCompleted = completion.completed;
     stats.tradeCompletionSource = completion.source || null;
     stats.tradeStage = tradeDisplayStage(sides, completion, signals);
-    if (signals.closed || stats.tradeStage === 'stale') {
+    if (signals.noticeStage || stats.tradeStage === 'stale') {
       stats.tradeStatus = stats.tradeStage;
       return;
     }
@@ -15822,7 +15841,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
   }
 
   function tradeStageOnly(stats) {
-    return ['expired', 'unavailable', 'no-trades', 'stale', 'open-empty'].includes(stats.tradeStage)
+    return ['expired', 'unavailable', 'no-trades', 'trade-list', 'stale', 'open-empty'].includes(stats.tradeStage)
       || (stats.tradeStage === 'one-sided' && stats.tradeSideCandidates < 2);
   }
 
@@ -15837,6 +15856,7 @@ This changes only the funding label. Quantities, prices, cost basis, and sales a
       expired: 'Trade expired. Live exit comparison is off.',
       unavailable: 'Trade unavailable. It may have expired.',
       'no-trades': 'No active trades.',
+      'trade-list': 'Open a trade to inspect its offers.',
       stale: 'Trade status may be out of date. Check Trades.',
     }[stats.tradeStage];
     const stageNotice = stageLabel ? `<div class="tsimm-note">${escapeHtml(stageLabel)}</div>` : '';
